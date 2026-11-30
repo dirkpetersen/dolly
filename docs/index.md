@@ -28,58 +28,41 @@ You need no Go and no root.
     ~/.local/bin/dolly config
     ```
 
-    In this example, what you type is in bold. Press Enter to accept a default in brackets.
+    `dolly config` asks seven groups of questions and tests each server and account as you go. Type these answers. Press Enter to accept a default in brackets.
 
-    <pre><code>Creating /home/you/.config/dolly/dolly.yaml from the template.
-    [1/7] Source servers (AD domain controllers)
-    Server URLs, comma-separated (ldaps://host, or ldap://host for StartTLS): <b>ldaps://dc01.example.edu</b>
-    Certificate chain sent by ldaps://dc01.example.edu (leaf first, not verified):
-      [0] subject: CN=dc01.example.edu
-      ...
-      ✓ TLS: the certificates verify against the CA certificates the servers sent: ca_file source-ca.pem (1 certificates), tls_fingerprint removed
-    [2/7] Source bind account
-    Bind name (a DN, a UPN such as svc-dolly@example.edu, or a bare account name): <b>svc-dolly@example.edu</b>
-    Password: <b>(type the password)</b>
-      ✓ ldaps://dc01.example.edu: bind works
-      ✓ bind as svc-dolly@example.edu works
-    [3/7] Source search bases
-    Groups base OUs (for example OU=Groups,DC=example,DC=edu; separate several with ;): <b>OU=Linux Groups,DC=example,DC=edu</b>
-    Groups filter [(objectClass=group)]: <b></b>
-      ✓ groups base OU=Linux Groups,DC=example,DC=edu returns entries
-    Users base OUs (optional): leave empty unless you want to sync non-members (sync_non_members, --sync-non-members); group members are found by DN without it. Separate several with ;, - for none: <b></b>
-    [4/7] Target server (OpenLDAP)
-    Server URL (ldaps://host, or ldap://host for StartTLS): <b>ldaps://ldap.example.org</b>
-    Certificate chain sent by ldaps://ldap.example.org (leaf first, not verified):
-      ...
-      ✓ TLS: the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)
-    [5/7] Target bind account
-    Bind DN (for example cn=admin,dc=example,dc=org): <b>cn=admin,dc=example,dc=org</b>
-    Password: <b>(type the password)</b>
-      ✓ bind as cn=admin,dc=example,dc=org works
-    [6/7] Target bases
-    users_base [ou=people,dc=example,dc=org]: <b></b>
-      ✓ users_base ou=people,dc=example,dc=org exists
-    groups_base [ou=group,dc=example,dc=org]: <b></b>
-      ✓ groups_base ou=group,dc=example,dc=org exists
-    state_base [ou=dolly,dc=example,dc=org]: <b></b>
-      - state_base ou=dolly,dc=example,dc=org does not exist yet; the first real run creates it
-    [7/7] Group schema and uid
-      rfc2307bis: groupOfNames + posixGroup, members as member and memberUid
-      rfc2307:    posixGroup only, members as memberUid
-      server schema: posixGroup is STRUCTURAL (RFC 2307), so the default is rfc2307
-    Group schema (rfc2307bis or rfc2307) [rfc2307]: <b></b>
-    AD attribute the uid comes from (sAMAccountName or uid) [sAMAccountName]: <b></b>
-    Summary
-      source.urls:         ldaps://dc01.example.edu
-      source TLS:          the certificates verify against the CA certificates the servers sent: ca_file source-ca.pem (1 certificates), tls_fingerprint removed
-      ...
-      target TLS:          the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)
-      ...
-    Write /home/you/.config/dolly/dolly.yaml? [y/N]: <b>y</b>
-    Wrote /home/you/.config/dolly/dolly.yaml, /home/you/.config/dolly/ad.secret, and /home/you/.config/dolly/ldap.secret.
-    Wrote /home/you/.config/dolly/source-ca.pem.
-    Running dolly check:
-    ...</code></pre>
+    - **[1/7] AD server URLs** (comma-separated):
+
+        ```text
+        ldaps://dc01.example.edu
+        ```
+
+    - **[2/7] AD bind name**, then its password:
+
+        ```text
+        svc-dolly@example.edu
+        ```
+
+    - **[3/7] Groups base OUs** (separate several with `;`). Then press Enter for the groups filter and for the users base:
+
+        ```text
+        OU=Linux Groups,DC=example,DC=edu
+        ```
+
+    - **[4/7] Target server URL:**
+
+        ```text
+        ldaps://ldap.example.org
+        ```
+
+    - **[5/7] Target bind DN**, then its password:
+
+        ```text
+        cn=admin,dc=example,dc=org
+        ```
+
+    - **[6/7] Target bases:** press Enter three times for `ou=people`, `ou=group` and `ou=dolly`, or type your own.
+    - **[7/7] Group schema and uid source:** press Enter twice. Dolly reads the schema from the server.
+    - **Write the config?** Type `y`. Dolly writes the config and the password files, then runs `dolly check`.
 
 4. See what Dolly would do with one or two test groups (their AD sAMAccountNames). This writes nothing:
 
