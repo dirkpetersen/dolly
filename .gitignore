@@ -53,3 +53,6 @@ site/
 # Release downloads (gh release download) in the working tree
 dolly_*.tar.gz
 checksums.txt
+
+# Internal docs with credentials (not for the repo)
+temp/
