@@ -95,7 +95,8 @@ func NewAD(conn Conn, url string, cfg *config.Config) *AD {
 		return a.dedupAttrs(out)
 	}
 	a.userAttrs = collect([]string{"userAccountControl"}, cfg.Mapping.Users.Attributes, cfg.Mapping.Users.Required)
-	a.groupAttrs = collect([]string{"member"}, cfg.Mapping.Groups.Attributes, cfg.Mapping.Groups.Required)
+	// sAMAccountName names a group for sync --only-groups.
+	a.groupAttrs = collect([]string{"member", "sAMAccountName"}, cfg.Mapping.Groups.Attributes, cfg.Mapping.Groups.Required)
 	a.lookupAttrs = a.dedupAttrs(append(append([]string(nil), a.userAttrs...), a.groupAttrs...))
 	return a
 }

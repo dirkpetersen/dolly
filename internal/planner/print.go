@@ -41,6 +41,9 @@ func (p *Plan) Print(w io.Writer) {
 		fmt.Fprintf(w, "AD: %d groups in scope; users base not read, %d members fetched by DN; %d unresolved, %d filtered, and %d non-user members skipped\n",
 			c.ADGroups, c.Followed, c.UnresolvedMembers, c.FilteredMembers, c.SkippedMembers)
 	}
+	if p.OnlyGroups > 0 {
+		fmt.Fprintf(w, "Groups: only %d listed (--only-groups); nothing else is treated as gone\n", p.OnlyGroups)
+	}
 	if p.Guard.OnlyGroupMembers {
 		fmt.Fprintf(w, "Users: only group members (%d found by DN lookup)\n", p.Guard.ADUsers)
 	}
@@ -186,8 +189,40 @@ func (p *Plan) Print(w io.Writer) {
 	// Not a warning: members without a target entry are expected in a
 	// groups-only deployment and are picked up once the entry exists.
 	if n := len(p.MissingMembers); n > 0 {
-		fmt.Fprintf(w, "  members skipped: %d not on the target (use --debug to list them)\n", n)
+		fmt.Fprintf(w, "  members skipped: %d not on the target%s (use --debug to list them)\n", n, noEntryCounts(p.MissingMembers))
 	}
+}
+
+// noEntryCounts breaks the skipped (group, user) pairs down by what the AD
+// user lacks for its own entry, most first: ", 30 of them have no uidNumber
+// in AD, 2 have no valid gidNumber in AD".
+func noEntryCounts(ms []MissingMember) string {
+	n := map[string]int{}
+	var labels []string
+	for _, m := range ms {
+		if m.NoEntry != "" {
+			if n[m.NoEntry] == 0 {
+				labels = append(labels, m.NoEntry)
+			}
+			n[m.NoEntry]++
+		}
+	}
+	sort.Slice(labels, func(i, j int) bool {
+		a, b := labels[i], labels[j]
+		return n[a] > n[b] || n[a] == n[b] && a < b
+	})
+	var b strings.Builder
+	for i, l := range labels {
+		of, verb := "", "have"
+		if i == 0 {
+			of = " of them"
+		}
+		if n[l] == 1 {
+			verb = "has"
+		}
+		fmt.Fprintf(&b, ", %d%s %s %s in AD", n[l], of, verb, l)
+	}
+	return b.String()
 }
 
 // PrintDebug writes the plan's debug details, one line each: the group

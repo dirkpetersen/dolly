@@ -15,6 +15,7 @@ dolly sync --force        # apply even if the mass-deletion guard trips
 dolly sync --debug        # also print per-entry debug lines to stderr
 dolly sync --only-group-members   # user entries only for members of the synced groups
 dolly sync --upg-prefix u-        # gidNumber from the AD group u-<uid>, for this run
+dolly sync --only-groups hpc,staff  # test run: only these AD groups and their members
 ```
 
 | Flag | Effect |
@@ -26,8 +27,9 @@ dolly sync --upg-prefix u-        # gidNumber from the AD group u-<uid>, for thi
 | `--debug` | Print debug details to stderr. See [The `--debug` flag](#the-debug-flag). |
 | `--only-group-members` | Same as `source.users.only_group_members: true`, for this run. User entries are made only for the members of the synced shared groups. Dolly fetches them by DN and doesn't read the AD users base. The plan header shows `Users: only group members (N found by DN lookup)`. See [Only group members](operations/only-group-members.md). |
 | `--upg-prefix PREFIX` | Same as `mapping.users.gid_from_upg` with `group_name: '<PREFIX>{{ .uid }}'` and `when: always`, for this run. The source of `gidNumber` is also left out of `mapping.users.required`. PREFIX is plain text. It must not be empty or contain `{{`. A `gid_from_upg` in the config is replaced for the run, and the first output line says so. See [gidNumber from the user private group](operations/gid-from-upg.md#the-upg-prefix-flag). |
+| `--only-groups NAME[,NAME...]` | Test run with only a few groups, given as AD `sAMAccountName` values (any case). AD is read as usual, but only the listed groups and their members get operations, nothing else is treated as gone, and no `cn=status` or mail is written. See [Testing with a few groups](#testing-with-a-few-groups). |
 
-A real run (also `dolly adopt`) prints a progress line to stderr about 2 seconds after it starts to apply the plan, once something has been applied, and then one every 60 seconds, for example `dolly: done 41200 of 194661 operations (21%), 3 failed, 0 skipped, 12m10s elapsed`. A phase that ends before its first line prints none, and these lines are not part of the mail or `cn=status`. Reading AD and the target (also in a dry run) prints the same kind of line about 2 seconds after each phase starts, once something has been read, and then every 10 seconds, for example `dolly: reading AD: 31500 users, 4200 groups so far, 10s elapsed` (a `--groups` run also counts the members fetched by DN), `dolly: reading target: 8200 entries so far, 10s elapsed`, and `dolly: looking up member uids: 1500 of 6000, 10s elapsed`.
+A real run (also `dolly adopt`) prints a progress line to stderr about 10 seconds after it starts to apply the plan, once something has been applied. Then the gap grows by 10 seconds after each line, up to 60 seconds (lines at about 10s, 30s, 60s, 100s, 150s, 210s, and then every 60 seconds), for example `dolly: done 41200 of 194661 operations (21%), 3 failed, 0 skipped, 12m10s elapsed`. A phase that ends before its first line prints none, and these lines are not part of the mail or `cn=status`. Reading AD and the target (also in a dry run) prints the same kind of line on the same schedule, once something has been read, for example `dolly: reading AD: 31500 users, 4200 groups so far, 10s elapsed` (a `--groups` run also counts the members fetched by DN), `dolly: reading target: 8200 entries so far, 10s elapsed`, and `dolly: looking up member uids: 1500 of 6000, 10s elapsed`.
 
 There is no `dolly diff` — use `dolly sync --dry-run` instead.
 
@@ -36,6 +38,19 @@ A groups-only run doesn't read the AD users base or the target's `users_base` in
 In a `--groups` run, a member's target DN comes from the user's own ownership record (`seeAlso`), not a fresh AD lookup, so a pending user rename causes no group churn. A member is added only if its entry already exists under `users_base` (see [Ownership](how-it-works/ownership.md)); otherwise it is skipped, counted in the summary, and listed with `--debug`. Neither AD users nor target users need `uidNumber`; only groups need `gidNumber`.
 
 `--users` and `--groups` each work standalone and never assume the other ran in the same invocation.
+
+## Testing with a few groups
+
+`dolly sync --only-groups hpc,staff` is a test run for a few groups, for example before the first full run on a new target. The value is a comma-separated list of AD group `sAMAccountName` values, matched without regard to case. Duplicate names are fine. There is no config key.
+
+- **Reads.** AD and the target are read as in a full run. So nested groups still flatten, and [`gid_from_upg`](operations/gid-from-upg.md) still finds a `u-<uid>` group that is not listed.
+- **What is planned.** Only the listed groups get group operations. A listed group syncs normally: new AD members are added, and owned members that left the AD group are removed. With `source.upg.from: ad`, a UPG group gets operations only if it is listed.
+- **Which users.** Only the members of the listed groups (after flattening) are managed users in this run, also when the users base is read. Other users get no operations.
+- **Nothing is gone.** The run treats no group and no user as gone: unlisted groups keep their members and records, and no user gets `missing-since`, loses memberships for being gone, or is pruned. A full run does that. A renamed user of the listed groups is still renamed everywhere, as in any run.
+- **Errors.** A name that matches no synced group (not in scope, filtered out, or ignored for a missing or invalid attribute) is an error before any change to users or groups (exit `1`). The message names every unknown name. A missing or empty value, or an empty element (`--only-groups`, `--only-groups=`, `--only-groups ,`), is a flag error before any read.
+- **Guard.** Removals count only within the subset. With `only_group_members`, the "no users" check counts the members of the listed groups.
+- **Status and mail.** A real run with `--only-groups` writes no `cn=status` and sends no mail, so it can't clear a failure of the full runs, send a false recovery, or reset the warnings hash. It still takes the run lock.
+- **Output.** The plan header has the line `Groups: only N listed (--only-groups); nothing else is treated as gone`. It works with `--users` and `--groups`. `dolly adopt` does not take it.
 
 ## The `--verbose` flag
 
@@ -54,6 +69,15 @@ With `member` in `mapping.groups.membership`, the message instead names the expe
 ```text
 debug: skip <uid> in <group DN>: no entry on the target at <member DN>
 ```
+
+In a run that syncs users, a skipped member that gets no user entry because the AD user lacks a required attribute (or has an invalid ID) also says why, and the summary line breaks the count down by that cause:
+
+```text
+debug: skip <uid> in <group DN>: no entry on the target under <users_base>; AD user has no uidNumber, so Dolly creates no entry
+  members skipped: 34 not on the target, 30 of them have no uidNumber in AD (use --debug to list them)
+```
+
+The count is of (group, user) pairs, so a user in three groups counts three times. The cause is `no <attribute>` for missing AD attributes (for example `no uidNumber and gidNumber`) and `no valid uidNumber` or `no valid gidNumber` for an ID that is not an integer from 0 to 4294967294. A `--groups` run does not check user entries, so it shows no cause. A member whose entry exists on the target (local or made by hand) is still added, whatever AD lacks.
 
 A skipped member is re-evaluated on every run and added (and recorded as Dolly-owned) as soon as a matching entry exists — see [Group membership](how-it-works/ownership.md#group-membership).
 

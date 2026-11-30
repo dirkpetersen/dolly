@@ -18,8 +18,10 @@ func (p *planner) planUsers() {
 	// Users gone from AD first, so a pruned entry frees its name for an AD
 	// user created or renamed in the same run.
 	// Each user's operations form one crash-safe sequence (see deps.go).
+	// spec: an --only-groups run treats no user as gone: its users are only
+	// the members of the listed groups, so every other record is outside it.
 	for _, guid := range model.SortedKeys(p.userRecs) {
-		if rec := p.userRecs[guid]; rec != nil && p.users[guid] == nil {
+		if rec := p.userRecs[guid]; rec != nil && p.users[guid] == nil && p.listed == nil {
 			p.in(func() { p.goneUser(rec) }, p.userSeq(guid))
 		}
 	}

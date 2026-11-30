@@ -107,6 +107,9 @@ type MissingMember struct {
 	UID   string // the member's uid
 	DN    string // the member's target DN
 	Why   string // e.g. "no entry on the target under ou=people,dc=local"
+	// NoEntry, set only in runs that sync users, is what the AD user lacks
+	// for its own entry, e.g. "no uidNumber" or "no valid gidNumber".
+	NoEntry string
 }
 
 // Warning is one line in the run summary. Warnings don't stop the run.
@@ -157,12 +160,14 @@ type Plan struct {
 	Real bool
 	// Verbose, set before printing, lists every operation and every
 	// ignored entry; without it Print shows counts (containers always).
-	Verbose  bool
-	Users    bool   // users were planned
-	Groups   bool   // groups were planned
-	UPG      string // source.upg.from, "" without a UPG set
-	Ops      []Op
-	Warnings []Warning
+	Verbose bool
+	Users   bool   // users were planned
+	Groups  bool   // groups were planned
+	UPG     string // source.upg.from, "" without a UPG set
+	// OnlyGroups is the number of groups --only-groups selected (0 without it).
+	OnlyGroups int
+	Ops        []Op
+	Warnings   []Warning
 	// MissingMembers are the (group, member) pairs skipped because the
 	// member has no entry on the target, sorted by group, then uid.
 	MissingMembers []MissingMember

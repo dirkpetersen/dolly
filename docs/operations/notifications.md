@@ -56,10 +56,11 @@ A **broken stale lock** (see [Run lock](../how-it-works/run-lock.md#stale-locks)
 
 **Warnings** — ignored entries, conflicts, duplicate IDs, groups still waiting for their first member — are mailed only when the list changes from the previous run, whatever `on` says, so a long-standing conflict doesn't nag forever. A *changed* `uidNumber`/`gidNumber` is a change, not a warning, and follows the `changes`/`always` rule above like any other change.
 
-Two cases never send mail at all:
+Three cases never send mail at all:
 
 - a run that finds the lock already held by another host — it exits `0` quietly and never touches `cn=status`;
-- `--dry-run` — it takes no lock and never writes `cn=status`.
+- `--dry-run` — it takes no lock and never writes `cn=status`;
+- `sync --only-groups` — a test run with a few groups. It never writes `cn=status`, so it can't clear a failure of the full runs, send a false recovery, or reset the warnings hash. See [Testing with a few groups](../commands.md#testing-with-a-few-groups).
 
 A run that can't reach the target at all can't read or write `cn=status` either, so it can't be mailed either way — it logs the error and exits `1`. Watch the systemd unit's result for that case (see `journalctl --user -u dolly`).
 

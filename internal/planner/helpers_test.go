@@ -76,7 +76,7 @@ func mkUser(n int, uid string) *model.ADObject {
 // mkGroup is an in-scope AD group; members are AD DNs.
 func mkGroup(n int, name string, members ...string) *model.ADObject {
 	return &model.ADObject{GUID: guid(n), DN: "CN=" + name + "," + adGroups, Kind: model.KindGroup, InScope: true,
-		Attrs: map[string][]string{"name": {name}, "gidNumber": {strconv.Itoa(5000 + n)}}, Members: members}
+		Attrs: map[string][]string{"name": {name}, "sAMAccountName": {name}, "gidNumber": {strconv.Itoa(5000 + n)}}, Members: members}
 }
 
 // tUser is the target entry the default mapping produces for mkUser(n, uid).

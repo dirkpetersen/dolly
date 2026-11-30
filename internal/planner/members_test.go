@@ -302,6 +302,67 @@ func TestGroupsOnlyWithLookups(t *testing.T) {
 	})
 }
 
+// Rule: in a run that syncs users, a skipped member says why Dolly makes
+// no entry for it: the AD user lacks a required attribute or has an invalid
+// ID. A groups-only run doesn't evaluate user entries, so it says nothing
+// more. A member with a local entry is added whatever AD lacks.
+func TestRuleSkippedMemberReason(t *testing.T) {
+	noUID := mkUser(1, "bob")
+	delete(noUID.Attrs, "uidNumber")
+	badUID := mkUser(1, "bob")
+	badUID.Attrs["uidNumber"] = []string{"-1"}
+	none := noNumbers(1, "bob")
+	because := func(what string) string {
+		return "bob in " + gdn("hpc") + ": no entry on the target under " + people + "; AD user has " + what + ", so Dolly creates no entry"
+	}
+	plain := "bob in " + gdn("hpc") + ": no entry on the target under " + people
+	for _, tc := range []struct {
+		name    string
+		user    *model.ADObject
+		opt     Options
+		target  []*model.Entry
+		missing []string
+		summary string
+	}{
+		{"no uidNumber", noUID, both, nil, []string{because("no uidNumber")},
+			"members skipped: 1 not on the target, 1 of them has no uidNumber in AD (use --debug"},
+		{"no numbers", none, both, nil, []string{because("no uidNumber and gidNumber")},
+			"members skipped: 1 not on the target, 1 of them has no uidNumber and gidNumber in AD (use --debug"},
+		{"invalid uidNumber", badUID, both, nil, []string{because("no valid uidNumber")},
+			"members skipped: 1 not on the target, 1 of them has no valid uidNumber in AD (use --debug"},
+		{"groups only", noUID, Options{Groups: true}, nil, []string{plain},
+			"members skipped: 1 not on the target (use --debug"},
+		{"local entry", noUID, both, []*model.Entry{localUID(udn("bob"), "bob")}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := build(t, cfg(t, uidOnly), world{ad: []*model.ADObject{tc.user, mkGroup(10, "hpc", tc.user.DN)}, target: tc.target}, tc.opt)
+			wantMissing(t, p, tc.missing...)
+			var b strings.Builder
+			p.Print(&b)
+			if tc.summary == "" {
+				index(t, p, "add-entry "+gdn("hpc")+" memberUid=bob")
+				if strings.Contains(b.String(), "  members skipped:") {
+					t.Errorf("no member skipped, yet:\n%s", b.String())
+				}
+			} else if !strings.Contains(b.String(), "  "+tc.summary) {
+				t.Errorf("output lacks %q:\n%s", tc.summary, b.String())
+			}
+		})
+	}
+	t.Run("counts pairs per reason", func(t *testing.T) {
+		a, b, c := noNumbers(1, "ann"), mkUser(2, "bob"), mkUser(3, "cy")
+		delete(b.Attrs, "uidNumber")
+		ad := []*model.ADObject{a, b, c, mkGroup(10, "hpc", a.DN, b.DN), mkGroup(11, "lab", b.DN)}
+		p := build(t, cfg(t, uidOnly), world{ad: ad}, both)
+		var out strings.Builder
+		p.Print(&out)
+		want := "  members skipped: 3 not on the target, 2 of them have no uidNumber in AD, 1 has no uidNumber and gidNumber in AD (use --debug to list them)\n"
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	})
+}
+
 func TestPrintGroupsOnlyHeader(t *testing.T) {
 	jdoe := noNumbers(1, "jdoe")
 	p, _ := buildGroupsOnly(t, cfg(t, uidOnly), world{ad: []*model.ADObject{jdoe, mkGroup(10, "hpc", jdoe.DN)}})

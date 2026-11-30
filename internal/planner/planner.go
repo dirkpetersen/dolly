@@ -25,6 +25,11 @@ type Options struct {
 	Adopt bool
 	// Now is the run's start time (for missing-since and pruning).
 	Now time.Time
+	// OnlyGroups (sync --only-groups) are the sAMAccountNames of the only AD
+	// groups to plan; nil plans all. AD is read as usual, but only these
+	// groups and their (flattened) members get operations, and nothing is
+	// treated as gone. A name that matches no synced group is an error.
+	OnlyGroups []string
 }
 
 // ReadADUsers reports whether the run must read the AD users base: in runs
@@ -50,7 +55,9 @@ func Build(ad *model.ADSnapshot, tgt *model.TargetSnapshot, recs *model.Records,
 	if opt.Groups && !opt.Adopt && !tgt.UsersRead && tgt.ExistingUsers == nil {
 		return nil, fmt.Errorf("planning groups needs the target's users: read users_base or look up the member uids (TargetSnapshot.ExistingUsers)")
 	}
-	p.prepare(ad)
+	if err := p.prepare(ad); err != nil {
+		return nil, err
+	}
 	if err := p.containers(tgt); err != nil {
 		return nil, err
 	}
@@ -149,7 +156,9 @@ type planner struct {
 	groups       map[string]*adGroup        // GUID -> synced in-scope AD groups of both sets (dedup winners)
 	userUPGs     map[string]*adGroup        // user GUID -> UPG made from the user (source.upg.from: users)
 	groupMembers map[string][]*model.ADObject
+	listed       map[string]bool   // GUIDs of the groups --only-groups names; nil plans all
 	ignoredWhy   map[string]string // GUID -> why an object is not managed
+	noEntry      map[string]string // GUID -> member user that gets no entry: "no uidNumber", "no valid gidNumber"
 	unresolved   map[string]bool
 	filtered     map[string]bool // DNKey -> in AD, but matching neither search filter
 	filteredSeen map[string]bool // filtered members referenced by a synced group
@@ -194,6 +203,7 @@ func newPlanner(ad *model.ADSnapshot, tgt *model.TargetSnapshot, recs *model.Rec
 		userUPGs:     map[string]*adGroup{},
 		groupMembers: map[string][]*model.ADObject{},
 		ignoredWhy:   map[string]string{},
+		noEntry:      map[string]string{},
 		unresolved:   map[string]bool{},
 		filtered:     map[string]bool{},
 		filteredSeen: map[string]bool{},
@@ -278,7 +288,7 @@ func newPlanner(ad *model.ADSnapshot, tgt *model.TargetSnapshot, recs *model.Rec
 
 // prepare maps and validates AD objects, deduplicates names, flattens
 // groups, and decides which users are managed.
-func (p *planner) prepare(ad *model.ADSnapshot) {
+func (p *planner) prepare(ad *model.ADSnapshot) error {
 	objs := append([]*model.ADObject(nil), ad.Objects...)
 	sort.Slice(objs, func(i, j int) bool { return model.MustDNKey(objs[i].DN) < model.MustDNKey(objs[j].DN) })
 	for _, o := range objs {
@@ -337,6 +347,9 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 		if why == "" {
 			why = badIDs(u.attrs, "uidNumber", "gidNumber")
 		}
+		if l := noEntryLabel(miss, u.attrs, why); l != "" {
+			p.noEntry[o.GUID] = l
+		}
 		if len(miss) > 0 {
 			why = "missing required attribute " + strings.Join(miss, ", ")
 		}
@@ -348,7 +361,7 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 			continue
 		}
 		p.validUsers[o.GUID] = u
-		if u.gidFromUPG && o.InScope && !p.onlyGroupMembers() { // with it, counted below for the managed users
+		if u.gidFromUPG && o.InScope && !p.onlyGroupMembers() && p.opt.OnlyGroups == nil { // else counted below for the managed users
 			p.plan.Counts.GIDFromUPG++
 		}
 	}
@@ -390,6 +403,9 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 	}) {
 		p.groups[g.obj.GUID] = g
 	}
+	if err := p.listGroups(); err != nil {
+		return err
+	}
 
 	// Flatten every synced group. Users reached this way are members, and
 	// the valid ones are managed, also when they are outside the users
@@ -407,6 +423,7 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 		}
 	}
 	shared := map[string]bool{} // GUIDs of members of the shared set
+	inList := map[string]bool{} // GUIDs of members of the --only-groups groups
 	for _, guid := range model.SortedKeys(p.groups) {
 		ms := p.flatten(p.groups[guid].obj, false)
 		p.groupMembers[guid] = ms
@@ -414,6 +431,9 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 			byGUID[m.GUID] = p.memberUsers[m.GUID]
 			if p.groups[guid].kind == model.GroupRecord {
 				shared[m.GUID] = true
+			}
+			if p.listed[guid] {
+				inList[m.GUID] = true
 			}
 		}
 	}
@@ -428,9 +448,11 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 		p.warn(WarnDuplicate, loser.obj.DN, fmt.Sprintf("uid %q is also used by %s, which wins", loser.uid, winner.obj.DN))
 	}) {
 		p.members[u.obj.GUID] = u
-		if p.validUsers[u.obj.GUID] != nil && (!only || shared[u.obj.GUID]) {
+		// spec: with --only-groups, only the members of the listed groups
+		// are managed users in this run.
+		if p.validUsers[u.obj.GUID] != nil && (!only || shared[u.obj.GUID]) && (p.listed == nil || inList[u.obj.GUID]) {
 			p.users[u.obj.GUID] = u
-			if only && u.gidFromUPG {
+			if (only || p.listed != nil) && u.gidFromUPG {
 				p.plan.Counts.GIDFromUPG++
 			}
 		}
@@ -443,6 +465,44 @@ func (p *planner) prepare(ad *model.ADSnapshot) {
 	p.plan.Counts.UnresolvedMembers = len(p.unresolved)
 	p.plan.Counts.FilteredMembers = len(p.filteredSeen)
 	p.plan.Counts.SkippedMembers = len(p.skipped)
+	return nil
+}
+
+// listGroups resolves Options.OnlyGroups to the synced groups (either set)
+// whose sAMAccountName matches, ignoring case. A name without a match is an
+// error: the group is not in scope, is filtered out, or is ignored.
+func (p *planner) listGroups() error {
+	if p.opt.OnlyGroups == nil {
+		return nil
+	}
+	want := map[string]bool{}
+	for _, n := range p.opt.OnlyGroups {
+		if n == "" {
+			return errors.New("--only-groups: empty group name")
+		}
+		want[strings.ToLower(n)] = true
+	}
+	if len(want) == 0 {
+		return errors.New("--only-groups: no group names")
+	}
+	p.listed = map[string]bool{}
+	found := map[string]bool{}
+	for guid, g := range p.groups {
+		if n := strings.ToLower(first(g.obj.Get("sAMAccountName"))); want[n] {
+			p.listed[guid], found[n] = true, true
+		}
+	}
+	var unknown []string
+	for _, n := range model.SortedKeys(want) {
+		if !found[n] {
+			unknown = append(unknown, n)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("--only-groups: no synced AD group has the sAMAccountName %s (not in scope, filtered out, or ignored for a missing or invalid attribute; use --dry-run -v to see the ignored entries)", strings.Join(unknown, ", "))
+	}
+	p.plan.OnlyGroups = len(p.listed)
+	return nil
 }
 
 // rank orders duplicate candidates: the one that already owns the target
@@ -606,6 +666,21 @@ func badIDs(attrs map[string][]string, names ...string) string {
 		}
 	}
 	return ""
+}
+
+// noEntryLabel names what a member user lacks for its own entry, for the
+// members-skipped summary: the missing AD attributes, else the invalid ID
+// (why is the badIDs or gid_from_upg result). "" when nothing lacks.
+func noEntryLabel(miss []string, attrs map[string][]string, why string) string {
+	switch {
+	case len(miss) > 0:
+		return "no " + strings.Join(miss, " and ")
+	case why == "":
+		return ""
+	case badIDs(attrs, "uidNumber") != "":
+		return "no valid uidNumber"
+	}
+	return "no valid gidNumber" // a bad gidNumber, or none from gid_from_upg
 }
 
 // upgGroup is an AD group that can give a user its gidNumber.

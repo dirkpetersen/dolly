@@ -50,7 +50,7 @@ Usage:
 Commands:
   sync       Read AD and the target, then apply the differences
              [--users|--groups] [--dry-run] [--force] [--debug] [-v]
-             [--only-group-members] [--upg-prefix PREFIX]
+             [--only-group-members] [--upg-prefix PREFIX] [--only-groups NAME,...]
   adopt      One-time takeover of an existing tree [--dry-run] [--debug] [-v]
   unlock     Show and remove the run lock after a crash [--yes]
   check      Test connectivity, binds, search scopes, size limits, and SMTP
@@ -175,13 +175,24 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		ov.upgPrefix = &v
 		return nil
 	})
+	var onlyGroups []string
+	fs.Func("only-groups", "test run: plan only these AD groups (comma-separated sAMAccountNames) and their members; nothing else is treated as gone, and no cn=status or mail is written", func(v string) error {
+		names, err := parseOnlyGroups(v)
+		onlyGroups = append(onlyGroups, names...)
+		return err
+	})
 	show := showFlags(fs)
 	fix := fs.String("fixture", "", "plan from a snapshot file (development only)")
+	// The flag package's own message for a missing value is unclear.
+	if n := len(args); n > 0 && (args[n-1] == "--only-groups" || args[n-1] == "-only-groups") {
+		fmt.Fprintf(stderr, "dolly sync: %s\n", errOnlyGroups)
+		return exitError
+	}
 	if code, ok := parse(fs, args); !ok {
 		return code
 	}
 	// --users and --groups select phases; both together, like neither, mean both.
-	opt := planner.Options{Users: *users || !*groups, Groups: *groups || !*users}
+	opt := planner.Options{Users: *users || !*groups, Groups: *groups || !*users, OnlyGroups: onlyGroups}
 	return plan("sync", *cfgPath, *fix, *dryRun, *force, *show, ov, opt, stdout, stderr)
 }
 
@@ -195,6 +206,23 @@ func runAdopt(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	return plan("adopt", *cfgPath, *fix, *dryRun, false, *show, overrides{}, planner.Options{Adopt: true}, stdout, stderr)
+}
+
+var errOnlyGroups = errors.New("--only-groups needs a comma-separated list of group sAMAccountNames, such as --only-groups hpc,staff")
+
+// parseOnlyGroups splits a --only-groups value. An empty value or element is
+// an error, and so is one that starts with "-": that is the next flag, taken
+// as the value because the list was left out.
+func parseOnlyGroups(v string) ([]string, error) {
+	var out []string
+	for _, n := range strings.Split(v, ",") {
+		n = strings.TrimSpace(n)
+		if n == "" || strings.HasPrefix(n, "-") {
+			return nil, errOnlyGroups
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // overrides are the sync flags that change the config for one run.
@@ -380,6 +408,13 @@ func realRun(cmd string, cfg *config.Config, force bool, sh show, opt planner.Op
 	var p *planner.Plan
 	var res *target.Result
 	status := func(failure, result string) {
+		if opt.OnlyGroups != nil {
+			// spec: an --only-groups run is a test run. Its outcome must not
+			// clear a failure or the warnings hash of the full runs, so it
+			// writes no cn=status and sends no mail.
+			fmt.Fprintf(stderr, "dolly %s: --only-groups: cn=status not written, no notification sent\n", cmd)
+			return
+		}
 		sctx, cancel := fresh()
 		defer cancel()
 		end := time.Now()
@@ -536,27 +571,32 @@ type writerConn interface {
 
 // Progress intervals: the first line of a phase after progressFirst (or,
 // while nothing is counted yet, at the next progressRetry with a count),
-// then one every progressEvery (apply) or readProgressEvery (reads); tests
-// shorten them.
+// then gaps that grow by progressStep after each line up to progressEvery
+// (lines at about 10s, 30s, 60s, 100s, ...); tests shorten them.
 var (
-	progressFirst     = 2 * time.Second
-	progressRetry     = 1 * time.Second
-	progressEvery     = 60 * time.Second
-	readProgressEvery = 10 * time.Second
+	progressFirst = 10 * time.Second
+	progressRetry = 1 * time.Second
+	progressStep  = 10 * time.Second
+	progressEvery = 60 * time.Second
 )
 
+// progressGap is the wait after the n-th progress line.
+func progressGap(n int) time.Duration {
+	return min(progressStep*time.Duration(n+1), progressEvery)
+}
+
 // ticker prints "dolly: <line(elapsed)>" to w after progressFirst, once
-// active reports a count above zero, and then every `every` until the
-// returned stop is called; stop waits for it, and a phase that ends before
+// active reports a count above zero, and then after each progressGap until
+// the returned stop is called; stop waits for it, and a phase that ends before
 // its first line prints nothing.
-func ticker(w io.Writer, every time.Duration, active func() bool, line func(elapsed time.Duration) string) (stop func()) {
+func ticker(w io.Writer, active func() bool, line func(elapsed time.Duration) string) (stop func()) {
 	quit, done := make(chan struct{}), make(chan struct{})
 	start := time.Now()
 	go func() {
 		defer close(done)
 		t := time.NewTimer(progressFirst)
 		defer t.Stop()
-		printed := false
+		printed := 0
 		for {
 			select {
 			case <-quit:
@@ -568,24 +608,24 @@ func ticker(w io.Writer, every time.Duration, active func() bool, line func(elap
 				return
 			default:
 			}
-			if !printed && !active() {
+			if printed == 0 && !active() {
 				t.Reset(progressRetry)
 				continue
 			}
-			printed = true
+			printed++
 			fmt.Fprintf(w, "dolly: %s\n", line(time.Since(start).Round(time.Second)))
-			t.Reset(every)
+			t.Reset(progressGap(printed))
 		}
 	}()
 	return func() { close(quit); <-done }
 }
 
 // applyWithProgress applies the plan, printing a plain progress line to
-// progress after progressFirst and then every progressEvery while it runs.
+// progress on the ticker schedule while it runs.
 func applyWithProgress(ctx context.Context, conn target.Conn, p *planner.Plan, log, progress io.Writer, debug bool) *target.Result {
 	var prog target.Progress
-	next := fmt.Sprintf("; next update every %gs", progressEvery.Seconds())
-	stop := ticker(progress, progressEvery, func() bool { return prog.Done.Load()+prog.Failed.Load()+prog.Skipped.Load() > 0 }, func(elapsed time.Duration) string {
+	next := fmt.Sprintf("; next update in %gs", progressGap(1).Seconds())
+	stop := ticker(progress, func() bool { return prog.Done.Load()+prog.Failed.Load()+prog.Skipped.Load() > 0 }, func(elapsed time.Duration) string {
 		n, total := prog.Done.Load(), len(p.Ops)
 		s := fmt.Sprintf("done %d of %d operations (%d%%), %d failed, %d skipped, %s elapsed%s",
 			n, total, n*100/int64(max(total, 1)), prog.Failed.Load(), prog.Skipped.Load(), elapsed, next)
@@ -662,7 +702,7 @@ func readLive(ctx context.Context, cfg *config.Config, opt planner.Options, stde
 	defer ad.Close()
 	summary("connected to AD %s as %s", ad.URL, cfg.Source.BindDN)
 	p := &ad.Progress
-	stop := ticker(progress, readProgressEvery, func() bool {
+	stop := ticker(progress, func() bool {
 		return p.Users.Load()+p.Groups.Load()+p.UPGs.Load()+p.Members.Load() > 0
 	}, func(elapsed time.Duration) string {
 		var parts []string
@@ -703,7 +743,7 @@ func readLive(ctx context.Context, cfg *config.Config, opt planner.Options, stde
 	}
 	defer tr.Close()
 	summary("connected to target %s as %s", tr.URL, cfg.Target.BindDN)
-	stop = ticker(progress, readProgressEvery, func() bool { return tr.Progress.Entries.Load() > 0 }, func(elapsed time.Duration) string {
+	stop = ticker(progress, func() bool { return tr.Progress.Entries.Load() > 0 }, func(elapsed time.Duration) string {
 		return fmt.Sprintf("reading target: %d entries so far, %s elapsed", tr.Progress.Entries.Load(), elapsed)
 	})
 	tgt, recs, err := tr.Read(ctx, readUsers)
@@ -731,7 +771,7 @@ func readLive(ctx context.Context, cfg *config.Config, opt planner.Options, stde
 			uids[i] = c.UID
 		}
 		// The total counts: "0 of M" already says the lookup is under way.
-		stop = ticker(progress, readProgressEvery, func() bool { return tr.Progress.UIDsTotal.Load() > 0 }, func(elapsed time.Duration) string {
+		stop = ticker(progress, func() bool { return tr.Progress.UIDsTotal.Load() > 0 }, func(elapsed time.Duration) string {
 			return fmt.Sprintf("looking up member uids: %d of %d, %s elapsed", tr.Progress.UIDsDone.Load(), tr.Progress.UIDsTotal.Load(), elapsed)
 		})
 		set, err := tr.LookupUsers(ctx, uids)

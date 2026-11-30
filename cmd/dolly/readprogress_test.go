@@ -57,9 +57,11 @@ func readWorld(t *testing.T, slow map[string]time.Duration) *config.Config {
 	dialTarget = func(context.Context, *config.Config) (*target.Reader, error) {
 		return target.NewReader(tgt, "ldaps://tgt", cfg), nil
 	}
-	oldFirst, oldEvery := progressFirst, readProgressEvery
-	progressFirst, readProgressEvery = 20*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { dialAD, dialTarget, progressFirst, readProgressEvery = oldAD, oldTgt, oldFirst, oldEvery })
+	oldFirst, oldStep, oldEvery := progressFirst, progressStep, progressEvery
+	progressFirst, progressStep, progressEvery = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() {
+		dialAD, dialTarget, progressFirst, progressStep, progressEvery = oldAD, oldTgt, oldFirst, oldStep, oldEvery
+	})
 	return cfg
 }
 

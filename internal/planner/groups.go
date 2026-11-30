@@ -14,7 +14,12 @@ func (p *planner) planGroups() {
 	// sequence; its member operations need that sequence, and each
 	// membership is a sequence of its own (see deps.go).
 	for _, g := range p.sortedGroups() {
-		p.in(func() { p.syncGroup(g) }, p.groupSeq(g.kind, g.obj.GUID))
+		if p.listed == nil || p.listed[g.obj.GUID] {
+			p.in(func() { p.syncGroup(g) }, p.groupSeq(g.kind, g.obj.GUID))
+		}
+	}
+	if p.listed != nil {
+		return // spec: an --only-groups run treats no group as gone
 	}
 	// Groups are never deleted. A group gone from AD loses its Dolly-owned
 	// members and its record; the entry and its local members stay. UPGs
@@ -61,8 +66,9 @@ func (p *planner) planUserUPGs() {
 		rec := p.groupRecs[guid]
 		// A user still synced but without a UPG this run (its gid_number
 		// value turned invalid) keeps its UPG as it is, unless disabled.
+		// With --only-groups, users outside the listed groups are not gone.
 		u := p.users[guid]
-		if rec == nil || rec.Kind != model.UPGRecord || p.userUPGs[guid] != nil || (u != nil && !u.disabled) {
+		if rec == nil || rec.Kind != model.UPGRecord || p.userUPGs[guid] != nil || (u != nil && !u.disabled) || (u == nil && p.listed != nil) {
 			continue
 		}
 		if p.userRecs[guid] == nil {
@@ -116,12 +122,21 @@ func (p *planner) onTarget(dn, uid string) bool {
 
 // missingMember records a member skipped because it has no entry on the
 // target. It is debug-level: counted in the summary, listed with --debug.
-func (p *planner) missingMember(group, dn, uid string) {
+// In a run that syncs users, a member that gets no entry because AD lacks
+// a required attribute says so (a groups-only run doesn't check entries).
+func (p *planner) missingMember(group, dn, uid, guid string) {
 	why := "no entry on the target under " + p.cfg.Target.UsersBase
 	if p.memberMode {
 		why = "no entry on the target at " + dn
 	}
-	p.plan.MissingMembers = append(p.plan.MissingMembers, MissingMember{Group: group, UID: uid, DN: dn, Why: why})
+	m := MissingMember{Group: group, UID: uid, DN: dn, Why: why}
+	if p.opt.Users && p.users[guid] == nil {
+		m.NoEntry = p.noEntry[guid]
+	}
+	if m.NoEntry != "" {
+		m.Why += "; AD user has " + m.NoEntry + ", so Dolly creates no entry"
+	}
+	p.plan.MissingMembers = append(p.plan.MissingMembers, m)
 }
 
 // desired returns the members a group should have: its flattened AD
@@ -143,7 +158,7 @@ func (p *planner) desired(g *adGroup) (want []member, keep map[string]bool) {
 		dn := p.userDN(u)
 		uid := model.RDNValue(dn)
 		if !p.onTarget(dn, uid) {
-			p.missingMember(g.dn, dn, uid)
+			p.missingMember(g.dn, dn, uid, o.GUID)
 			keep[model.MustDNKey(dn)] = true
 			continue
 		}
@@ -170,7 +185,9 @@ func MemberCandidates(ad *model.ADSnapshot, tgt *model.TargetSnapshot, recs *mod
 	if err != nil {
 		return nil, err
 	}
-	p.prepare(ad)
+	if err := p.prepare(ad); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
 	var out []MemberCandidate
 	for _, g := range p.sortedGroups() {
