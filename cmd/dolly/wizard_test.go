@@ -102,14 +102,15 @@ func runWizard(t *testing.T, path string, answers ...string) (int, string, strin
 	return runCLI("config", "--config", path)
 }
 
-// The answers for a new config: trust both servers, bind, accept the
-// target base defaults, RFC 2307 with sAMAccountName.
+// The answers for a new config: both servers (their self-signed
+// certificates are pinned without a question), bind, accept the target base
+// defaults, RFC 2307 with sAMAccountName.
 func (w *wizardWorld) newAnswers() []string {
 	return []string{
-		w.adURL, "", // 1: Enter trusts
+		w.adURL,                       // 1
 		"svc-dolly@example.edu", adPw, // 2
 		"OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "", // 3
-		w.tgtURL, "", // 4
+		w.tgtURL,                   // 4
 		"cn=admin,dc=local", tgtPw, // 5
 		"", "", "", // 6: the defaults under dc=local
 		"rfc2307", "", // 7: Enter takes sAMAccountName
@@ -139,7 +140,7 @@ func TestConfigWizardNew(t *testing.T) {
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
 	}
-	for _, want := range []string{"Creating " + path, "[1/7] Source servers", "[7/7] Group schema", "Trust these certificates (they become tls_fingerprint, and ca_file is removed)? [Y/n]",
+	for _, want := range []string{"Creating " + path, "[1/7] Source servers", "[7/7] Group schema", "! TLS: tls_fingerprint [" + w.adFP + "], ca_file removed, because the certificate of 127.0.0.1 is self-signed",
 		"✓ bind as svc-dolly@example.edu works", "✓ users base OU=People,DC=example,DC=edu returns entries",
 		"! groups base OU=Groups,DC=example,DC=edu: no entries match", "users_base [ou=people,dc=local]",
 		"✓ users_base ou=people,dc=local exists", "groups_base ou=group,dc=local does not exist yet",
@@ -184,13 +185,13 @@ func TestConfigWizardNew(t *testing.T) {
 		}
 	}
 
-	// Editing: Enter keeps every value; the existing pins are kept.
+	// Editing: Enter keeps every value; the same certificates give the same pins.
 	before, _ := os.ReadFile(path)
 	code, out, errs = runWizard(t, path,
-		"", "n", "y", // URLs kept, not re-trusted, keep the existing pins
+		"",     // URLs kept
 		"", "", // bind name and password kept
 		"", "", "", "", "",
-		"", "n", "y",
+		"",
 		"", "",
 		"", "", "",
 		"", "",
@@ -213,20 +214,20 @@ func TestConfigWizardNew(t *testing.T) {
 	}
 }
 
-// A rejected certificate asks for the URLs again; a failed bind asks for
-// the name and password again.
+// A failed certificate fetch asks for the URLs again; a failed bind asks
+// for the name and password again.
 func TestConfigWizardRetries(t *testing.T) {
 	w := newWizardWorld(t)
 	path := filepath.Join(t.TempDir(), "dolly.yaml")
 	a := w.newAnswers()
-	answers := append([]string{w.adURL, "x", "n"}, a[:2]...)    // asked again, rejected, then trusted
-	answers = append(answers, "svc-dolly@example.edu", "wrong") // bind failed
-	answers = append(answers, a[2:]...)                         // then the right password
+	answers := append([]string{"ldaps://127.0.0.1:1", "y"}, a[:1]...) // fetch failed, asked again
+	answers = append(answers, "svc-dolly@example.edu", "wrong")       // bind failed
+	answers = append(answers, a[1:]...)                               // then the right password
 	code, out, errs := runWizard(t, path, answers...)
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
 	}
-	if !strings.Contains(out, "Enter the URLs again.") || !strings.Contains(out, "enter y or n") || !strings.Contains(out, "Server URLs, comma-separated (ldaps://host, or ldap://host for StartTLS) ["+w.adURL+"]") ||
+	if !strings.Contains(out, "Enter the URLs again? (No ends dolly config)") || !strings.Contains(out, "Server URLs, comma-separated (ldaps://host, or ldap://host for StartTLS) [ldaps://127.0.0.1:1]") ||
 		!strings.Contains(out, "✗ bind failed") || !strings.Contains(out, "2 of 3 tries left") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -274,8 +275,8 @@ func TestConfigWizardWritesNothing(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
-		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
+	edit := []string{w.adURL, "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
+		w.tgtURL, "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
 	code, _, errs := runWizard(t, path, edit...)
 	if code != 1 || !strings.Contains(errs, "the original files were restored") {
 		t.Errorf("rollback: exit %d %s", code, errs)
@@ -307,8 +308,8 @@ func TestConfigWizardSymlinkAndDCs(t *testing.T) {
 	if err := os.Symlink(realPath, link); err != nil {
 		t.Skip(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
-		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
+	edit := []string{w.adURL, "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
+		w.tgtURL, "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
 	code, out, errs := runWizard(t, link, edit...)
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
@@ -335,18 +336,18 @@ func TestConfigWizardSymlinkAndDCs(t *testing.T) {
 	dead := "ldaps://" + addr // fetchable, but checkDial refuses it
 	*w.dials = nil
 	code, out, errs = runWizard(t, link,
-		w.adURL+", "+dead, "n", "", "y", // other URLs: no keep offer
+		w.adURL+", "+dead, // other URLs, pinned without a question
 		"", "wrong", "", adPw,
 		"", "", "", "", "",
-		"", "y", "", "",
+		"", "", "",
 		"", "", "",
 		"", "", "", // schema, placeholder, uid
 		"y")
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
 	}
-	if strings.Contains(out, "Keep the existing") {
-		t.Errorf("keep offered for other URLs:\n%s", out)
+	if strings.Contains(out, "Trust these") {
+		t.Errorf("a trust question:\n%s", out)
 	}
 	if !strings.Contains(out, "✓ "+w.adURL+": bind works") || !strings.Contains(out, "! "+dead+": dial tcp: connection refused") {
 		t.Errorf("no per-DC lines:\n%s", out)
@@ -372,8 +373,8 @@ func TestConfigWizardAbortAndTemplateUID(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
-		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "rfc2307", "", "uid", "y"}
+	edit := []string{w.adURL, "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
+		w.tgtURL, "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "rfc2307", "", "uid", "y"}
 	code, out, errs := runWizard(t, path, edit...)
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
@@ -401,7 +402,7 @@ func TestWriteConfigSetInterrupted(t *testing.T) {
 		return old(p)
 	}
 	t.Cleanup(func() { reloadConfig = old })
-	err := writeConfigSet(path, path, data, map[string]string{"ad.secret": "a", "ldap.secret": "b"})
+	err := writeConfigSet(path, path, data, map[string]string{"ad.secret": "a", "ldap.secret": "b"}, nil)
 	if err == nil || err.Error() != "interrupted after writing; files are complete" {
 		t.Fatalf("err = %v", err)
 	}

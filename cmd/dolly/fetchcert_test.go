@@ -112,11 +112,11 @@ func TestFetchCertWritesPins(t *testing.T) {
 		}
 		for _, want := range []string{
 			"source.urls: [ldaps://dc01.example.edu:636, ldaps://dc02.example.edu:636] -> [" + url + "]",
-			"source.tls_fingerprint: [" + fp + "]",
-			"source.ca_file: removed",
+			"source TLS: tls_fingerprint [" + fp + "], ca_file removed, because the certificate of 127.0.0.1 is self-signed",
+			"A new server certificate needs dolly fetch-cert again",
 			"target.url: ldap://ldap.example.edu:389 -> " + url,
 			"target.start_tls: true -> false",
-			"target.ca_file: removed",
+			"target TLS: tls_fingerprint [" + fp + "], ca_file removed",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("summary lacks %q:\n%s", want, out)
@@ -202,7 +202,7 @@ func TestFetchCertWritesPins(t *testing.T) {
 		t.Cleanup(func() { reloadConfig = old })
 		code, _, errs := runCLI("fetch-cert", "--target", url, "--config", path, "--yes")
 		after, _ := os.ReadFile(path)
-		if code != 1 || !strings.Contains(errs, "the original was restored") || string(before) != string(after) {
+		if code != 1 || !strings.Contains(errs, "the original files were restored") || string(before) != string(after) {
 			t.Errorf("exit %d %s", code, errs)
 		}
 		if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {

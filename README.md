@@ -37,6 +37,59 @@ You need no Go and no root.
     ~/.local/bin/dolly config
     ```
 
+    In this example, what you type is in bold. Press Enter to accept a default in brackets.
+
+    <pre><code>Creating /home/you/.config/dolly/dolly.yaml from the template.
+    [1/7] Source servers (AD domain controllers)
+    Server URLs, comma-separated (ldaps://host, or ldap://host for StartTLS): <b>ldaps://dc01.example.edu</b>
+    Certificate chain sent by ldaps://dc01.example.edu (leaf first, not verified):
+      [0] subject: CN=dc01.example.edu
+      ...
+      ✓ TLS: the certificates verify against the CA certificates the servers sent: ca_file source-ca.pem (1 certificates), tls_fingerprint removed
+    [2/7] Source bind account
+    Bind name (a DN, a UPN such as svc-dolly@example.edu, or a bare account name): <b>svc-dolly@example.edu</b>
+    Password: <b>(type the password)</b>
+      ✓ ldaps://dc01.example.edu: bind works
+      ✓ bind as svc-dolly@example.edu works
+    [3/7] Source search bases
+    Groups base OUs (for example OU=Groups,DC=example,DC=edu; separate several with ;): <b>OU=Linux Groups,DC=example,DC=edu</b>
+    Groups filter [(objectClass=group)]: <b></b>
+      ✓ groups base OU=Linux Groups,DC=example,DC=edu returns entries
+    Users base OUs (optional): leave empty unless you want to sync non-members (sync_non_members, --sync-non-members); group members are found by DN without it. Separate several with ;, - for none: <b></b>
+    [4/7] Target server (OpenLDAP)
+    Server URL (ldaps://host, or ldap://host for StartTLS): <b>ldaps://ldap.example.org</b>
+    Certificate chain sent by ldaps://ldap.example.org (leaf first, not verified):
+      ...
+      ✓ TLS: the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)
+    [5/7] Target bind account
+    Bind DN (for example cn=admin,dc=example,dc=org): <b>cn=admin,dc=example,dc=org</b>
+    Password: <b>(type the password)</b>
+      ✓ bind as cn=admin,dc=example,dc=org works
+    [6/7] Target bases
+    users_base [ou=people,dc=example,dc=org]: <b></b>
+      ✓ users_base ou=people,dc=example,dc=org exists
+    groups_base [ou=group,dc=example,dc=org]: <b></b>
+      ✓ groups_base ou=group,dc=example,dc=org exists
+    state_base [ou=dolly,dc=example,dc=org]: <b></b>
+      - state_base ou=dolly,dc=example,dc=org does not exist yet; the first real run creates it
+    [7/7] Group schema and uid
+      rfc2307bis: groupOfNames + posixGroup, members as member and memberUid
+      rfc2307:    posixGroup only, members as memberUid
+      server schema: posixGroup is STRUCTURAL (RFC 2307), so the default is rfc2307
+    Group schema (rfc2307bis or rfc2307) [rfc2307]: <b></b>
+    AD attribute the uid comes from (sAMAccountName or uid) [sAMAccountName]: <b></b>
+    Summary
+      source.urls:         ldaps://dc01.example.edu
+      source TLS:          the certificates verify against the CA certificates the servers sent: ca_file source-ca.pem (1 certificates), tls_fingerprint removed
+      ...
+      target TLS:          the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)
+      ...
+    Write /home/you/.config/dolly/dolly.yaml? [y/N]: <b>y</b>
+    Wrote /home/you/.config/dolly/dolly.yaml, /home/you/.config/dolly/ad.secret, and /home/you/.config/dolly/ldap.secret.
+    Wrote /home/you/.config/dolly/source-ca.pem.
+    Running dolly check:
+    ...</code></pre>
+
 4. See what Dolly would do with one or two test groups (their AD sAMAccountNames). This writes nothing:
 
     ```bash
@@ -45,7 +98,7 @@ You need no Go and no root.
 
 - Run these steps as a regular user, never as root.
 - If `~/.local/bin` is on your `PATH`, you can type `dolly` instead of the full path.
-- `dolly config` asks before it trusts each server certificate and before it writes any file.
+- `dolly config` decides the certificate trust by itself and shows the decision. It asks before it writes any file.
 - Read the plan. Then run `dolly sync --only-groups hpc-users,hpc-admins` for a real test with these groups only. When the result is correct, run `dolly sync` for all groups, and enable the timer with `systemctl --user enable --now dolly.timer`. `dolly install` does not enable it.
 - To check the download, compare its SHA-256 with `checksums.txt` in the same release.
 - Full documentation: [dirkpetersen.github.io/dolly](https://dirkpetersen.github.io/dolly/).
@@ -110,7 +163,7 @@ What this config does:
 - Every member of these groups (also through nested groups) that has `uidNumber` and `gidNumber` in AD becomes a user under `ou=people`. Users that are in none of the groups are not synced.
 - Dolly creates `ou=people`, `ou=group` and `ou=dolly` if they are missing. `ou=dolly` holds Dolly's own records and the run lock.
 - The users mapping, the `sync` settings and the safety limits take the defaults from the template.
-- The server certificates must verify against the system CAs. For a private CA, run `dolly fetch-cert --source URL --target URL` once, or use `dolly config`.
+- The server certificates must verify against the system CAs, or you set up trust once. For a private CA, run `dolly fetch-cert --source URL --target URL` or use `dolly config`: they write a `ca_file` from the CA the server sends, or a pin as a last resort. A pinned certificate that later verifies against the system CAs is updated automatically.
 
 **Changes in v0.0.5:** a config without a `mapping.users` section now takes the uid (and `cn`) from `sAMAccountName`, not from AD's `uid` attribute. To keep `uid`, set `mapping.users` explicitly (`uid: uid`, `cn: uid`, `required: [uid, uidNumber, gidNumber]`, and `.uid` in `homeDirectory`).
 
@@ -481,9 +534,9 @@ dolly skill
 | `dolly unlock` | Shows the current run lock (holder, and age by the server's `createTimestamp`) and removes it after asking for confirmation. Without `--yes`, stdin must be a terminal: Dolly refuses (exit `1`) rather than guess when it isn't, for example under cron. `--yes` skips the prompt. Use it after a crash, when no run is active |
 | `dolly check` | Tests the config, every domain controller, the target's containers and size limit, and SMTP, one `✓`/`✗`/`!` line each; exits `1` if any check fails. Writes nothing. `--groups` for a groups-only deployment; `--send-test-mail` also sends one test message to `notify.to`. See "Checking a config" |
 | `dolly install` | Copies the binary to `~/.local/bin`, creates the config from the built-in template if missing, and writes the `systemd --user` units. `--users` or `--groups` and `--config FILE` are baked into the unit's `ExecStart`. See "Running it on a schedule" |
-| `dolly config [--config FILE]` | Interactive setup: servers (certificates fetched and pinned after you confirm them), binds (tested at once), bases, and the group schema. Passwords go to `ad.secret` and `ldap.secret` (`0600`). Writes nothing until you confirm, then runs `dolly check`. See "Interactive setup" |
+| `dolly config [--config FILE]` | Interactive setup: servers (certificates fetched, and the trust chosen and shown: system CAs, a CA file, or pins), binds (tested at once), bases, and the group schema. Passwords go to `ad.secret` and `ldap.secret` (`0600`). Writes nothing until you confirm, then runs `dolly check`. See "Interactive setup" |
 | `dolly uninstall` | Stops and disables the timer, removes the units and the binary, and keeps the config |
-| `dolly fetch-cert [--source URL]... [--target URL] [--config FILE] [--yes]` | Fetches each chain like the form below, then writes the given URLs and their leaf pins to the config after confirmation (`--source` replaces `source.urls` and `source.tls_fingerprint`; `--target` sets `target.url`, `target.tls_fingerprint`, and `start_tls` by the scheme; `ca_file` is removed on that side). See "TLS certificates" |
+| `dolly fetch-cert [--source URL]... [--target URL] [--config FILE] [--yes]` | Fetches each chain like the form below, then writes the given URLs to the config after confirmation (`--source` replaces `source.urls`; `--target` sets `target.url` and `start_tls` by the scheme). Per side it chooses the system CAs (no `ca_file`, no pins), a `source-ca.pem`/`target-ca.pem` from the CA the server sends, or leaf pins. See "TLS certificates" |
 | `dolly fetch-cert URL [--out FILE]` | Connects to `ldaps://host[:636]`, or `ldap://host[:389]` with StartTLS, without verifying the server and without sending credentials, and prints each certificate of the chain the server sends (subject, issuer, validity with expired ones flagged, SHA-256 fingerprint), then a ready-to-paste `tls_fingerprint` line for the leaf. `--out FILE` also writes the chain as PEM (mode `0644`, usable as `ca_file`); an existing file is never overwritten. Reads no config. See "TLS certificates" |
 | `dolly version` | Prints the version, commit, build date, and the Go version it was built with |
 
@@ -515,7 +568,7 @@ dolly skill
 
 ### Interactive setup
 
-`dolly config [--config FILE]` creates or edits the config interactively, in seven steps: the AD domain controllers, the AD bind account, the AD search bases, the target server, the target bind account, the target bases, and the group schema with the uid source. Enter keeps the value in `[brackets]`. When you edit a config, that is the current value. A new config has defaults only for the group schema and the uid source (from the template) and for the target bases (from the target's `namingContexts`); the URLs, the bind names, and the AD bases have no default. Right after you enter server URLs, Dolly fetches each certificate chain (no credentials) and asks whether to trust it; if you do, the leaf fingerprints become `tls_fingerprint` and `ca_file` is removed on that side. Keeping the existing `ca_file`/`tls_fingerprint` instead is offered only when the URLs name the same servers as before. If a fetch fails, you can enter the URLs again or stop. A plaintext target (`ldap://` without StartTLS) can't be set up with `dolly config`: edit `dolly.yaml` by hand. Each bind is tested at once (three tries; each failed AD bind can count toward the account's lockout). The AD bind is tried on every domain controller, with one `✓` or `!` line each, but an invalid-credentials error stops at the first one. Step 3 asks for the groups base OUs first (required; separate several with `;`, since DNs contain commas), then the groups filter, then the users base OUs (optional: leave it empty unless you want to sync non-members, because group members are found by DN without it; `-` clears it). Only if you give a users base does it ask `Sync every user in these bases, not only group members (sync_non_members: true)?` (default no, or yes when the config already has it) and the users filter. It writes `users_base`, `users_filter`, `groups_base`, `groups_filter`, and `sync_non_members`. Each AD base gets a one-entry search, each target base is checked (missing is fine: Dolly creates it). Passwords are read without echo, never printed, and written to `ad.secret` and `ldap.secret` in the config's directory (mode `0600`, `bind_password_file`); the inline `bind_password` is cleared. If `bind_password_file` named another file before, the summary says so, and the old file is left in place. If the schema or the uid source changes, `mapping.users` and `mapping.groups` are rewritten from the template to match, so custom attributes are lost; the summary says so. (UPG settings live in the top-level `upg` section, which the rewrite leaves alone.) If the current uid source is a template (`{{ ... }}`), a schema change makes you choose `sAMAccountName` or `uid`. Nothing is written until you confirm the summary; then the files are written atomically, validated (an invalid result restores every file), and `dolly check` runs. A symlinked config stays a link: the file it points to is written, and the password files go beside the link. A signal during the write is held until the files are complete, and then ends the run (exit `1`, `interrupted after writing; files are complete`). If `dolly check` finds problems, the exit code is `1` (`files written; dolly check found N problems`). Without `--config` it edits the config Dolly finds, or creates `$XDG_CONFIG_HOME/dolly/dolly.yaml`. In step 7 Dolly reads the target's schema: a STRUCTURAL `posixGroup` makes `rfc2307` the default, an AUXILIARY one `rfc2307bis`, and choosing the other one shows a warning and asks again; if the schema can't be read, the default stays and Dolly says so. The uid source defaults to `sAMAccountName` for a new config, and to the current value when you edit one. Prompts are yellow on a terminal; set `NO_COLOR` to turn this off. A config that is byte-identical to the template (as `dolly install` writes it) is treated as a new config. It needs a terminal, and it does not touch `notify` or `sync`, except that a new config gets `notify.smtp_host: ""` (notifications off, since the template's example host would fail every check and run); edit the `notify` section by hand to get mail.
+`dolly config [--config FILE]` creates or edits the config interactively, in seven steps: the AD domain controllers, the AD bind account, the AD search bases, the target server, the target bind account, the target bases, and the group schema with the uid source. Enter keeps the value in `[brackets]`. When you edit a config, that is the current value. A new config has defaults only for the group schema and the uid source (from the template) and for the target bases (from the target's `namingContexts`); the URLs, the bind names, and the AD bases have no default. Right after you enter server URLs, Dolly fetches each certificate chain (no credentials) and decides the trust by itself, per side, with no question: the system CAs (`ca_file` and `tls_fingerprint` removed), a `source-ca.pem` or `target-ca.pem` beside the config (from the CA certificates the servers sent), or leaf pins. The summary shows the decision (`source TLS: ...`, `target TLS: ...`). See "TLS certificates". If a fetch fails, you can enter the URLs again or stop. A plaintext target (`ldap://` without StartTLS) can't be set up with `dolly config`: edit `dolly.yaml` by hand. Each bind is tested at once (three tries; each failed AD bind can count toward the account's lockout). The AD bind is tried on every domain controller, with one `✓` or `!` line each, but an invalid-credentials error stops at the first one. Step 3 asks for the groups base OUs first (required; separate several with `;`, since DNs contain commas), then the groups filter, then the users base OUs (optional: leave it empty unless you want to sync non-members, because group members are found by DN without it; `-` clears it). Only if you give a users base does it ask `Sync every user in these bases, not only group members (sync_non_members: true)?` (default no, or yes when the config already has it) and the users filter. It writes `users_base`, `users_filter`, `groups_base`, `groups_filter`, and `sync_non_members`. Each AD base gets a one-entry search, each target base is checked (missing is fine: Dolly creates it). Passwords are read without echo, never printed, and written to `ad.secret` and `ldap.secret` in the config's directory (mode `0600`, `bind_password_file`); the inline `bind_password` is cleared. If `bind_password_file` named another file before, the summary says so, and the old file is left in place. If the schema or the uid source changes, `mapping.users` and `mapping.groups` are rewritten from the template to match, so custom attributes are lost; the summary says so. (UPG settings live in the top-level `upg` section, which the rewrite leaves alone.) If the current uid source is a template (`{{ ... }}`), a schema change makes you choose `sAMAccountName` or `uid`. Nothing is written until you confirm the summary; then the files are written atomically, validated (an invalid result restores every file), and `dolly check` runs. A symlinked config stays a link: the file it points to is written, and the password files go beside the link. A signal during the write is held until the files are complete, and then ends the run (exit `1`, `interrupted after writing; files are complete`). If `dolly check` finds problems, the exit code is `1` (`files written; dolly check found N problems`). Without `--config` it edits the config Dolly finds, or creates `$XDG_CONFIG_HOME/dolly/dolly.yaml`. In step 7 Dolly reads the target's schema: a STRUCTURAL `posixGroup` makes `rfc2307` the default, an AUXILIARY one `rfc2307bis`, and choosing the other one shows a warning and asks again; if the schema can't be read, the default stays and Dolly says so. The uid source defaults to `sAMAccountName` for a new config, and to the current value when you edit one. Prompts are yellow on a terminal; set `NO_COLOR` to turn this off. A config that is byte-identical to the template (as `dolly install` writes it) is treated as a new config. It needs a terminal, and it does not touch `notify` or `sync`, except that a new config gets `notify.smtp_host: ""` (notifications off, since the template's example host would fail every check and run); edit the `notify` section by hand to get mail.
 
 ```bash
 dolly config                                  # create or edit the default config
@@ -742,6 +795,7 @@ Each run that got the lock decides from those notes, before writing them, whethe
 
 - **Failures, whatever `on` says.** A read error, a tripped guard, a rejected operation, and a stop by signal or `run_timeout` are failures. Dolly mails when a failure first appears (or when it was never mailed, for example because the send failed), then a reminder at most every `remind_every` (by `failure-notified`) while it persists, and one "recovered" mail when a run succeeds again. So an AD outage overnight is two or three mails, not 96. While a failure persists, a *different* failure (its text differs from the failure last mailed, ignoring counts, timestamps, and durations) is mailed right away as "failure changed" (at most once an hour, or once per `remind_every` if that is shorter, so a failure flapping between two texts can't mail every run), and only failure mails reset the reminder clock, so a changes or warnings mail sent during the failure doesn't postpone the reminder.
 - **A broken stale lock** (see "Run lock") is mailed, even if the run then succeeds.
+- **A changed pinned certificate** that verifies against the system CAs (Dolly updated `tls_fingerprint`; see "TLS certificates") is mailed too, whatever `on` says: subject `<host> dolly sync: a server certificate changed`. The run is still a success.
 - **`on: changes`** also mails when the run applied at least one operation; **`on: always`** mails every run.
 - **Warnings** (ignored entries, conflicts, duplicates, groups waiting for members; not changed ID numbers, which are changes) are mailed only when the list changes, whatever `on` says. Dolly stores a short hash of the list in `warnings-hash`, one note per run scope (`warnings-hash`, `warnings-hash-users`, `warnings-hash-groups`, `warnings-hash-adopt`), so alternating `--users` and `--groups` runs don't flip it. A run that failed before planning leaves the hash alone.
 - A run that finds the lock held never mails, and neither does `--dry-run`. A run that can't reach the target at all can't read or write `cn=status`, so it isn't mailed either; it logs the error and exits `1` (watch the unit's result in systemd).
@@ -752,10 +806,23 @@ SMTP without authentication (plain relay, the usual campus relay on port 25) nee
 
 ## TLS certificates
 
-Dolly verifies every LDAP server's certificate. There are two ways to make an untrusted server work:
+Dolly verifies every LDAP server's certificate. A connection works in one of three ways:
 
-- **`ca_file`:** a PEM bundle of the CA (or chain) that signed the server's certificate, added to the system roots. Use it for a real CA, such as an internal AD CA. Dolly then checks the chain, the expiry, and the host name as usual.
-- **`tls_fingerprint`:** pin the server's own (leaf) certificate. It is a list of SHA-256 fingerprints of the certificate's DER bytes, written `sha256:AB:CD:...` or as plain hex, with or without colons, in any case. Dolly accepts the connection only if the leaf certificate matches one entry; the CA chain, the expiry, and the host name are not checked, because the pin itself identifies the server. `source.tls_fingerprint` is a list because each DC has its own certificate: list one entry per DC (any DC may match any entry). When a certificate is renewed, add the new fingerprint before the change and remove the old one after it. Pinning suits self-signed certificates, or a CA you shouldn't trust, such as the demo certificate of the `osixia/openldap` image, whose CA has expired and whose CA private key is public. `ca_file` and `tls_fingerprint` can't both be set on the same side.
+- **System CAs:** the server's chain verifies against the system roots, with the host name. No setting is needed. This is the best case, and it is what a public CA gives you.
+- **`ca_file`:** a PEM bundle of the CA (or chain) that signed the server's certificate, added to the system roots. Use it for a real private CA, such as an internal AD CA. Dolly then checks the chain, the expiry, and the host name as usual.
+- **`tls_fingerprint`:** pin the server's own (leaf) certificate. It is a list of SHA-256 fingerprints of the certificate's DER bytes, written `sha256:AB:CD:...` or as plain hex, with or without colons, in any case. A leaf that matches one entry is accepted without CA, expiry, or host name checks, because the pin itself identifies the server. A leaf that matches no entry is accepted only if the chain verifies against the system roots with the host name, and then the pin is updated (see below). For a host name that a public CA can certify, a pin is no longer stronger than the system CAs. `source.tls_fingerprint` is a list because each DC has its own certificate: list one entry per DC (any DC may match any entry). Pinning suits self-signed certificates, or a CA you shouldn't trust, such as the demo certificate of the `osixia/openldap` image, whose CA has expired and whose CA private key is public.
+
+`ca_file` and `tls_fingerprint` can't both be set on the same side.
+
+**Automatic choice.** `dolly config` and `dolly fetch-cert --source/--target` fetch each chain without credentials and choose by themselves, per side (the source with all its DCs together, and the target). They ask no trust question. The choice is shown in the summary or in the change list (`source TLS: ...`, `target TLS: ...`):
+
+1. **Every chain verifies against the system CAs** (full verification with the host name, using the intermediate certificates the server sent): Dolly writes no `ca_file` and no `tls_fingerprint`, and removes existing ones on that side. It prints `the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)`.
+2. **Else, every leaf verifies against the system CAs plus the CA (non-leaf) certificates the servers sent:** Dolly writes those CA certificates as PEM to `source-ca.pem` or `target-ca.pem` beside the config file (mode `0644`, atomic; an existing file of that name is replaced), sets `ca_file` to that name, and removes `tls_fingerprint`. With several DCs, their CA certificates are merged into one `source-ca.pem` without duplicates, and every DC must verify against it. A renewed server certificate from the same CA then needs no change. Limit: if a server sends only an intermediate CA and not the root, that intermediate becomes the trust anchor. When the issuing CA itself is replaced, run `dolly fetch-cert --source/--target` again, or put the root CA into `ca_file` or the system trust store.
+3. **Else** (a self-signed leaf, no CA sent, a name the certificate does not list, an expired certificate, and so on): Dolly pins the leaf certificates (`tls_fingerprint`, one entry per URL, in the same order as `source.urls`), removes `ca_file`, and prints why. A new server certificate then needs `dolly fetch-cert --source/--target` again, unless it verifies against the system CAs (see below).
+
+The wizard tests the binds with the fetched leaf pins in cases 2 and 3, because the CA file is not written yet. Dolly never accepts a certificate at run time that does not verify against a trusted CA (system roots or `ca_file`) or match a pin, because the bind password goes over that TLS session. Case 2 trusts the CA the server sent at setup time. That is the same trust on first use as a pin, so compare the printed chain and fingerprints with the server over another channel, as described below.
+
+**Pins update themselves.** In a real `dolly sync`, `adopt`, `unlock`, and `check`, when a server has `tls_fingerprint` and its leaf matches no pin, but the chain verifies against the system CAs (system roots only, with the host name), Dolly accepts the connection and updates the config file. It logs `dolly: <url>: certificate changed; it verifies against the system CAs, so tls_fingerprint was updated (new sha256:...)`. For the source, the pin at the same index as the URL in `source.urls` is replaced (if the two lists differ in length, the new fingerprint is added). For the target, the single pin is replaced. The edit keeps comments, key order, and the file mode, is atomic, and is validated by loading the config (restored on failure). If the write fails, that is only a warning (`dolly: warning: <url>: certificate changed; it verifies against the system CAs, so the run goes on, but updating tls_fingerprint in FILE failed: ...`) and the run goes on. In a real run the line goes to stderr (journald) and into the run's captured output, so it is in `cn=status` and in the mail. A changed pin is mailed whatever `notify.on` says (subject `<host> dolly sync: a server certificate changed`, reason `a pinned server certificate changed and tls_fingerprint was updated`), like a broken stale lock. The run itself is a success (exit `0`). With `--dry-run`, the connection is still accepted (so the dry run can read), but Dolly writes no file and sends no mail. It prints `dolly: warning: <url>: certificate changed; it verifies against the system CAs (new sha256:...). --dry-run writes nothing, so the next real run or dolly check updates tls_fingerprint`. Real `sync`, `adopt`, `unlock`, and `check` update the pin. A changed certificate that does not verify against the system CAs still fails: the error says the certificate matches no `tls_fingerprint` and does not verify against the system CAs, names the new fingerprint, and points to `dolly fetch-cert URL`. `dolly check` prints the same `tls_fingerprint was updated` line among its checks.
 
 `dolly fetch-cert` shows what a server sends. It connects without verifying, sends no credentials, and prints each certificate's subject, issuer, validity (expired ones flagged), and SHA-256 fingerprint, then a line to paste into `dolly.yaml`:
 
@@ -782,13 +849,13 @@ To pin the server's own certificate, set in dolly.yaml (instead of ca_file):
   tls_fingerprint: ["sha256:3A:9F:...:C2"]
 ```
 
-With `--source URL` (once per DC) and `--target URL`, `dolly fetch-cert` writes the config instead: `--source` replaces `source.urls` with exactly the given URLs (in that order) and `source.tls_fingerprint` with their leaf fingerprints, so the two lists always match; `--target` sets `target.url`, `target.tls_fingerprint`, and `target.start_tls` (`true` for `ldap://`, which the fetch used StartTLS on, `false` for `ldaps://`). `ca_file` is removed on a side that gets pins. The config is found as usual (`--config`, `./dolly.yaml`, `$XDG_CONFIG_HOME/dolly/dolly.yaml`). Dolly shows the changes (old and new URLs, the new pins, `ca_file` and `start_tls` changes) and asks `Write these changes to <path>? [y/N]`; without a terminal it needs `--yes`. It edits the YAML in place, so comments and the other keys stay (blank lines are not kept), writes the file atomically with mode `0600` (or the stricter original mode), and validates the result, restoring the original file if it is invalid. If any fetch fails, nothing is written. It never prints passwords.
+With `--source URL` (once per DC) and `--target URL`, `dolly fetch-cert` writes the config instead: `--source` replaces `source.urls` with exactly the given URLs (in that order), and `--target` sets `target.url` and `target.start_tls` (`true` for `ldap://`, which the fetch used StartTLS on, `false` for `ldaps://`). For each side, it chooses system CAs, `ca_file`, or pins as described above, and sets or removes `ca_file` and `tls_fingerprint` to match. The config is found as usual (`--config`, `./dolly.yaml`, `$XDG_CONFIG_HOME/dolly/dolly.yaml`). Dolly shows the changes (old and new URLs, the TLS decision per side, the new pins or CA file, `start_tls` changes) and asks `Write these changes to <path>? [y/N]`; this is a write confirmation, not a trust question. Without a terminal it needs `--yes`. It edits the YAML in place, so comments and the other keys stay (blank lines are not kept), writes the file atomically with mode `0600` (or the stricter original mode), and validates the result, restoring the original file if it is invalid. If any fetch fails, nothing is written. It never prints passwords.
 
 ```bash
 dolly fetch-cert --source ldaps://dc01.example.edu --source ldaps://dc02.example.edu --target ldap://ldap.example.edu:389
 ```
 
-`--out` writes the chain as PEM with mode `0644` and never overwrites an existing file. A fingerprint fetched over the network is only as trustworthy as that network: compare it with the certificate on the server itself (for example `openssl x509 -in /path/to/cert.pem -noout -fingerprint -sha256` there) before you pin it.
+`--out` writes the chain as PEM with mode `0644` and never overwrites an existing file. A fingerprint fetched over the network is only as trustworthy as that network: compare it with the certificate on the server itself (for example `openssl x509 -in /path/to/cert.pem -noout -fingerprint -sha256` there) before you use it.
 
 When a TLS connection fails certificate verification, in `dolly sync` and in `dolly check`, the error names the cause, the server's leaf fingerprint, and the `dolly fetch-cert URL` command to run. A pinned server whose certificate doesn't match says so and prints the fingerprint it sent.
 
@@ -801,7 +868,7 @@ openssl s_client -connect dc01.example.edu:636 -showcerts </dev/null 2>/dev/null
 openssl x509 -in ~/.config/dolly/ad-ca.pem -noout -subject -issuer -fingerprint -sha256
 ```
 
-Dolly never disables certificate verification: without a pin it verifies the chain against the system roots plus `ca_file`, and with a pin it checks the pin.
+Dolly never disables certificate verification: without a pin it verifies the chain against the system roots plus `ca_file`, and with a pin it accepts the pinned leaf, or a chain that verifies against the system roots with the host name.
 
 ## Permissions
 

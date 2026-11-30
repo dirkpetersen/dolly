@@ -2,10 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,8 +27,8 @@ type stringList []string
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
-// reloadConfig validates the config after fetch-cert wrote it; tests
-// replace it.
+// reloadConfig validates the config after fetch-cert, dolly config, or a
+// pin update wrote it; tests replace it.
 var reloadConfig = config.Load
 
 // pinEdit is one key fetch-cert sets in a config section.
@@ -59,12 +63,62 @@ func flowList(vals []string, quoted bool) *yaml.Node {
 
 func scalar(tag, v string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: v} }
 
+// trustSide fetches each URL's chain (no credentials), prints it, and
+// decides how the side verifies these servers (ldapconn.DecideTrust).
+func trustSide(ctx context.Context, urls []string, stdout, stderr io.Writer) (ldapconn.Trust, error) {
+	var hosts []string
+	var chains [][]*x509.Certificate
+	for _, u := range urls {
+		chain, err := fetchAndPrint(ctx, u, stdout, stderr)
+		if err != nil {
+			return ldapconn.Trust{}, err
+		}
+		fmt.Fprintln(stdout)
+		p, _ := url.Parse(u) // fetchAndPrint parsed it
+		hosts, chains = append(hosts, p.Hostname()), append(chains, chain)
+	}
+	return ldapconn.DecideTrust(hosts, chains)
+}
+
+// applyTrust adds a TLS decision to s: ca_file and tls_fingerprint are
+// removed, then set again as the decision needs. For ldapconn.TrustCA it
+// returns the CA file's name (<section>-ca.pem, beside the config) and
+// its PEM content.
+func applyTrust(s *pinSide, t ldapconn.Trust) (string, []byte) {
+	s.remove = append(s.remove, "ca_file", "tls_fingerprint")
+	switch t.Kind {
+	case ldapconn.TrustCA:
+		name := s.section + "-ca.pem"
+		var b bytes.Buffer
+		for _, c := range t.CAs {
+			_ = pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}) // a bytes.Buffer write can't fail
+		}
+		s.edits = append(s.edits, pinEdit{"ca_file", scalar("!!str", name), true})
+		return name, b.Bytes()
+	case ldapconn.TrustPin:
+		s.edits = append(s.edits, pinEdit{"tls_fingerprint", flowList(t.Pins, true), true})
+	}
+	return "", nil
+}
+
+// trustText says what a TLS decision writes, and why.
+func trustText(section string, t ldapconn.Trust) string {
+	switch t.Kind {
+	case ldapconn.TrustSystem:
+		return "the certificates verify against the system CAs: no ca_file and no tls_fingerprint (both removed)"
+	case ldapconn.TrustCA:
+		return fmt.Sprintf("the certificates verify against the CA certificates the servers sent: ca_file %s-ca.pem (%d certificates), tls_fingerprint removed", section, len(t.CAs))
+	}
+	return "tls_fingerprint [" + strings.Join(t.Pins, ", ") + "], ca_file removed, because " + t.Reason +
+		". A new server certificate needs dolly fetch-cert again, unless it verifies against the system CAs"
+}
+
 // writePins is dolly fetch-cert with --source/--target: fetch each chain
-// (no credentials), then, after confirmation, write the given URLs and
-// their leaf fingerprints to the config. --source replaces source.urls and
-// source.tls_fingerprint, so the two lists always match; --target sets
-// target.url, target.tls_fingerprint, and start_tls by the scheme. ca_file
-// is removed on a side that gets pins (the two can't be combined).
+// (no credentials), decide per side how to verify the servers (system CAs,
+// a ca_file with the CA certificates the servers sent, or leaf pins; see
+// ldapconn.DecideTrust), and, after confirmation, write the URLs and that
+// decision to the config. --source replaces source.urls; --target sets
+// target.url and start_tls by the scheme.
 func writePins(ctx context.Context, sources []string, targetURL, cfgFlag string, yes bool, stdout, stderr io.Writer) int {
 	path, err := config.Find(cfgFlag)
 	if err == nil {
@@ -79,51 +133,45 @@ func writePins(ctx context.Context, sources []string, targetURL, cfgFlag string,
 		fmt.Fprintf(stderr, "dolly fetch-cert: %v\n", err)
 		return exitError
 	}
-	pin := func(raw string) (string, bool) {
-		chain, err := fetchAndPrint(ctx, raw, stdout, stderr)
+	list := func(v []string) string { return "[" + strings.Join(v, ", ") + "]" }
+	certs := map[string][]byte{}
+	decide := func(s *pinSide, urls []string) bool {
+		t, err := trustSide(ctx, urls, stdout, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "dolly fetch-cert: nothing was written\n")
-			return "", false
+			return false
 		}
-		fmt.Fprintln(stdout)
-		return ldapconn.Fingerprint(chain[0]), true
+		if name, data := applyTrust(s, t); name != "" {
+			certs[name] = data
+		}
+		s.summary = append(s.summary, s.section+" TLS: "+trustText(s.section, t))
+		return true
 	}
-	list := func(v []string) string { return "[" + strings.Join(v, ", ") + "]" }
 
 	var sides []pinSide
 	if len(sources) > 0 {
-		var urls, pins []string
+		var urls []string
 		for _, u := range sources {
-			fp, ok := pin(u)
-			if !ok {
-				return exitError
-			}
-			urls, pins = appendNew(urls, u), appendNew(pins, fp)
+			urls = appendNew(urls, u)
 		}
-		s := pinSide{section: "source", remove: []string{"ca_file"},
-			edits: []pinEdit{{"urls", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: flowList(urls, false).Content}, true}, // block style, like the template
-				{"tls_fingerprint", flowList(pins, true), true}},
-			summary: []string{"source.urls: " + list(cfg.Source.URLs) + " -> " + list(urls), "source.tls_fingerprint: " + list(pins)}}
-		if cfg.Source.CAFile != "" {
-			s.summary = append(s.summary, "source.ca_file: removed (it can't be combined with pins)")
+		s := pinSide{section: "source",
+			edits:   []pinEdit{{"urls", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: flowList(urls, false).Content}, true}}, // block style, like the template
+			summary: []string{"source.urls: " + list(cfg.Source.URLs) + " -> " + list(urls)}}
+		if !decide(&s, urls) {
+			return exitError
 		}
 		sides = append(sides, s)
 	}
 	if targetURL != "" {
-		fp, ok := pin(targetURL)
-		if !ok {
-			return exitError
-		}
 		startTLS := ldapconn.Scheme(targetURL) == "ldap" // the fetch used StartTLS
-		s := pinSide{section: "target", remove: []string{"ca_file"},
-			edits: []pinEdit{{"url", scalar("!!str", targetURL), true}, {"tls_fingerprint", flowList([]string{fp}, true), true},
-				{"start_tls", scalar("!!bool", fmt.Sprint(startTLS)), startTLS}},
-			summary: []string{"target.url: " + cfg.Target.URL + " -> " + targetURL, "target.tls_fingerprint: " + list([]string{fp})}}
+		s := pinSide{section: "target",
+			edits:   []pinEdit{{"url", scalar("!!str", targetURL), true}, {"start_tls", scalar("!!bool", fmt.Sprint(startTLS)), startTLS}},
+			summary: []string{"target.url: " + cfg.Target.URL + " -> " + targetURL}}
 		if cfg.Target.StartTLS != startTLS {
 			s.summary = append(s.summary, fmt.Sprintf("target.start_tls: %v -> %v", cfg.Target.StartTLS, startTLS))
 		}
-		if cfg.Target.CAFile != "" {
-			s.summary = append(s.summary, "target.ca_file: removed (it can't be combined with pins)")
+		if !decide(&s, []string{targetURL}) {
+			return exitError
 		}
 		sides = append(sides, s)
 	}
@@ -151,22 +199,19 @@ func writePins(ctx context.Context, sources []string, targetURL, cfgFlag string,
 	if err == nil {
 		var edited []byte
 		if edited, err = editConfig(orig, sides); err == nil {
-			err = writeConfigFile(path, edited)
+			err = writeConfigSet(path, path, edited, nil, certs)
 		}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "dolly fetch-cert: writing %s: %v\n", path, err)
 		return exitError
 	}
-	if _, err := reloadConfig(path); err != nil {
-		if rerr := writeConfigFile(path, orig); rerr != nil {
-			fmt.Fprintf(stderr, "dolly fetch-cert: the new config is invalid (%v), and restoring the original failed: %v\n", err, rerr)
-			return exitError
-		}
-		fmt.Fprintf(stderr, "dolly fetch-cert: the new config is invalid, so the original was restored: %v\n", err)
-		return exitError
-	}
 	fmt.Fprintf(stdout, "Wrote %s.\n", path)
+	for _, name := range []string{"source-ca.pem", "target-ca.pem"} {
+		if certs[name] != nil {
+			fmt.Fprintf(stdout, "Wrote %s.\n", filepath.Join(filepath.Dir(path), name))
+		}
+	}
 	return exitOK
 }
 
@@ -267,6 +312,11 @@ func writeConfigFile(path string, data []byte) error {
 	if st, err := os.Stat(path); err == nil {
 		mode &= st.Mode().Perm()
 	}
+	return writeFileAtomic(path, data, mode)
+}
+
+// writeFileAtomic replaces (or creates) path atomically with the given mode.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err

@@ -126,4 +126,17 @@ a lock while another host runs Dolly.
 
 Every TLS connection is verified. `dolly fetch-cert URL` prints a server's
 certificate chain and its `tls_fingerprint` line. `dolly fetch-cert --source
-URL --target URL` writes the URLs and pins into the config.
+URL --target URL` and `dolly config` write the URLs and choose the trust per
+side without a trust question: the system CAs (no `ca_file`, no pins), else a
+`source-ca.pem` or `target-ca.pem` from the CA the server sends, else leaf pins.
+Run them again when the issuing CA, or a pinned certificate that does not
+verify against the system CAs, changes.
+
+A pinned certificate that changes but verifies against the system CAs is
+accepted, and a real run (sync, adopt, unlock, check) updates `tls_fingerprint` in the config by itself. A `--dry-run` accepts it too but writes nothing and sends no mail: it prints `--dry-run writes nothing, so the next real run or dolly check updates tls_fingerprint`. Look for
+`certificate changed; it verifies against the system CAs, so tls_fingerprint
+was updated` in the output or in a mail with the subject `a server certificate
+changed`. A `warning: ... updating tls_fingerprint in FILE failed` line means
+the run went on but the config is unchanged: fix the file permissions or edit
+the pin by hand. A changed certificate that does not verify fails: run
+`dolly fetch-cert URL` and compare the fingerprint with the server.

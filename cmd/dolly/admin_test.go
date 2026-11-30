@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -552,5 +553,39 @@ func TestClockSkewLockFailsAndIsMailed(t *testing.T) {
 	code, out, _ := runCLI("unlock", "--yes", "--config", cfg)
 	if code != 0 || !strings.Contains(out, "CLOCK SKEW") || !strings.Contains(out, "started: "+future) || dir.Has(lockDN) {
 		t.Errorf("unlock: exit %d\n%s", code, out)
+	}
+}
+
+// A pinned server's changed certificate that ldapconn accepted (it verified
+// against the system CAs) is a warning in the run output, updates the pin,
+// and is mailed; the run still succeeds.
+func TestPinUpdateIsMailed(t *testing.T) {
+	s := smtpfake.Start(t, smtpfake.Options{StartTLS: true})
+	withSMTPRoots(t, s)
+	oldFP, newFP := ldapconn.Fingerprint(&x509.Certificate{Raw: []byte("old")}), ldapconn.Fingerprint(&x509.Certificate{Raw: []byte("new")})
+	cfg := testConfig(t, s, "  ca_file: ldap-ca.pem", `  tls_fingerprint: ["`+oldFP+`"]`)
+	dir := ldapfake.New()
+	withFake(t, dir, "", false)
+	withSnapshots(t, "testdata/fixture.yaml")
+	read := readSnapshots
+	readSnapshots = func(ctx context.Context, c *config.Config, opt planner.Options, log, progress io.Writer) (*fixture.Snapshots, error) {
+		ldapconn.PinChanged(c.Target.URL, newFP) // what ldapconn.Dial reports for a verified new certificate
+		return read(ctx, c, opt, log, progress)
+	}
+	code, _, errs := runCLI("sync", "--config", cfg)
+	want := "certificate changed; it verifies against the system CAs, so tls_fingerprint was updated (new " + newFP + ")"
+	if code != 0 || !strings.Contains(errs, want) {
+		t.Fatalf("exit %d\n%s", code, errs)
+	}
+	if c, err := config.Load(cfg); err != nil || strings.Join(c.Target.TLSFingerprint, ",") != newFP {
+		t.Errorf("config: %v %v", err, c)
+	}
+	msgs := s.Messages()
+	if len(msgs) != 1 {
+		t.Fatalf("%d mails", len(msgs))
+	}
+	subj, body := mailBody(t, msgs[0])
+	if !strings.Contains(subj, "dolly sync: a server certificate changed") || !strings.Contains(body, want) || !strings.Contains(body, "Outcome:  succeeded") {
+		t.Errorf("subject %q\n%s", subj, body)
 	}
 }

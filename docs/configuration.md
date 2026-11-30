@@ -200,8 +200,8 @@ Connection and search settings for Active Directory. Dolly only ever reads from 
 | Key | Default / example | Meaning |
 |---|---|---|
 | `urls` | `[ldaps://dc01.example.edu:636, ldaps://dc02.example.edu:636]` | Domain controllers, tried in random order each run to spread the load: a connect or bind failure moves on to the next one (invalid credentials don't, to spare the account's lockout counter). An `ldap://` URL is always upgraded with StartTLS. |
-| `ca_file` | `ad-ca.pem` (optional) | CA certificate to trust for AD's TLS chain. See [TLS certificates](operations/tls.md). Not with `tls_fingerprint`. |
-| `tls_fingerprint` | `["sha256:AB:CD:..."]` (optional) | Pin the leaf certificate of each DC by SHA-256 fingerprint. One entry per DC. CA, expiry, and host name are then not checked. Not with `ca_file`. Get the value with `dolly fetch-cert`. See [TLS certificates](operations/tls.md). |
+| `ca_file` | `ad-ca.pem` (optional) | CA certificate to trust for AD's TLS chain. `dolly config` and `dolly fetch-cert --source` can write it as `source-ca.pem`. See [TLS certificates](operations/tls.md). Not with `tls_fingerprint`. |
+| `tls_fingerprint` | `["sha256:AB:CD:..."]` (optional) | Pin the leaf certificate of each DC by SHA-256 fingerprint. One entry per DC. A matching leaf is accepted without CA, expiry, or host name checks. A leaf that matches no pin is accepted only if the chain verifies against the system roots with the host name (then the pin is updated). Not with `ca_file`. Get the value with `dolly fetch-cert`. Dolly updates a pin by itself when the new certificate verifies against the system CAs. See [TLS certificates](operations/tls.md). |
 | `bind_dn` | `CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu` | The AD service account to bind as. A DN, a UPN such as `svc-dolly@example.edu`, or a bare account name such as `svc-dolly`. See [AD bind name](#ad-bind-name). |
 | `bind_password` | `""` | Inline bind password. Set only one of `bind_password` / `bind_password_file`. See [Passwords](#passwords). |
 | `bind_password_file` | `ad.secret` | Path to a file holding the bind password. Resolved against the config file's directory if relative. |
@@ -220,8 +220,8 @@ Connection settings and base DNs for the target LDAP server. Dolly reads and wri
 |---|---|---|
 | `url` | `ldap://ldap.example.edu:389` | The target server. |
 | `start_tls` | `true` | Upgrade the connection with StartTLS. |
-| `ca_file` | `ldap-ca.pem` (optional) | CA certificate to trust for the target's TLS chain. Not with `tls_fingerprint`. |
-| `tls_fingerprint` | `["sha256:AB:CD:..."]` (optional) | Pin the target server's leaf certificate by SHA-256 fingerprint. CA, expiry, and host name are then not checked. Not with `ca_file`. See [TLS certificates](operations/tls.md). |
+| `ca_file` | `ldap-ca.pem` (optional) | CA certificate to trust for the target's TLS chain. `dolly config` and `dolly fetch-cert --target` can write it as `target-ca.pem`. Not with `tls_fingerprint`. |
+| `tls_fingerprint` | `["sha256:AB:CD:..."]` (optional) | Pin the target server's leaf certificate by SHA-256 fingerprint. A matching leaf is accepted without CA, expiry, or host name checks. A leaf that matches no pin is accepted only if the chain verifies against the system roots with the host name (then the pin is updated). Not with `ca_file`. Dolly updates the pin by itself when the new certificate verifies against the system CAs. See [TLS certificates](operations/tls.md). |
 | `bind_dn` | `cn=admin,dc=local` | The bind DN used to read and write the target. See [Permissions](operations/permissions.md) for the access it needs. |
 | `bind_password` | `""` | Inline bind password. Set only one of `bind_password` / `bind_password_file`. See [Passwords](#passwords). |
 | `bind_password_file` | `ldap.secret` | Path to a file holding the bind password. |

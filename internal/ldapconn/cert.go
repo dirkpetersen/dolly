@@ -1,6 +1,7 @@
 package ldapconn
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -98,15 +99,119 @@ func ParseFingerprint(s string) (string, error) {
 
 var errPinMismatch = errors.New("matches no tls_fingerprint")
 
+// SystemRoots returns the CA certificates Dolly trusts without ca_file: the
+// system roots. Tests replace it.
+var SystemRoots = x509.SystemCertPool
+
+// PinChanged, if set, is called when a pinned server's leaf certificate
+// matches no pin, but its chain verifies against the system roots with the
+// hostname check, so the connection is accepted anyway (see pinnedConfig).
+// rawURL is the URL dialed. The command layer updates the config; this
+// package writes no config. It is read once per Dial.
+var PinChanged func(rawURL, fingerprint string)
+
+// VerifyChain verifies chain (leaf first, as the server sent it) for host:
+// a full x509 verification with the hostname, the chain's other
+// certificates as intermediates, and as roots the system roots plus cas.
+func VerifyChain(host string, chain, cas []*x509.Certificate) error {
+	if len(chain) == 0 {
+		return errors.New("the server sent no certificate")
+	}
+	roots, err := SystemRoots()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	} else {
+		roots = roots.Clone() // never add cas to a shared pool
+	}
+	for _, c := range cas {
+		roots.AddCert(c)
+	}
+	inter := x509.NewCertPool()
+	for _, c := range chain[1:] {
+		inter.AddCert(c)
+	}
+	_, err = chain[0].Verify(x509.VerifyOptions{DNSName: host, Roots: roots, Intermediates: inter})
+	return err
+}
+
+// Trust kinds, decided by DecideTrust.
+const (
+	TrustSystem = "system" // the chains verify against the system roots: no ca_file, no pin
+	TrustCA     = "ca"     // the leaves verify against the CA certificates the servers sent: ca_file
+	TrustPin    = "pin"    // neither (self-signed leaf, a name the certificate doesn't list, ...): tls_fingerprint
+)
+
+// Trust is how Dolly verifies the servers of one config side.
+type Trust struct {
+	Kind   string
+	CAs    []*x509.Certificate // TrustCA: the CA certificates for ca_file, no duplicates
+	Pins   []string            // the leaf fingerprints, one per server (tls_fingerprint for TrustPin)
+	Reason string              // TrustPin: why neither CA check works
+}
+
+// DecideTrust decides how to verify the servers of one side from the
+// chains they sent (hosts[i] sent chains[i], leaf first). If every chain
+// verifies against the system roots, nothing is needed. Else, if every
+// leaf verifies (with the hostname) against the system roots plus the
+// non-leaf certificates the servers sent, those go to ca_file, so a renewed
+// server certificate from the same CA needs no change. Else only a leaf pin
+// works.
+func DecideTrust(hosts []string, chains [][]*x509.Certificate) (Trust, error) {
+	t := Trust{Kind: TrustSystem}
+	var failing []int
+	for i, chain := range chains {
+		if len(chain) == 0 {
+			return Trust{}, fmt.Errorf("%s sent no certificate", hosts[i])
+		}
+		t.Pins = append(t.Pins, Fingerprint(chain[0]))
+		if VerifyChain(hosts[i], chain, nil) != nil {
+			failing = append(failing, i)
+		}
+	}
+	if len(failing) == 0 {
+		return t, nil
+	}
+	seen := map[string]bool{}
+	for _, i := range failing {
+		for _, c := range chains[i][1:] {
+			if fp := Fingerprint(c); !seen[fp] {
+				seen[fp] = true
+				t.CAs = append(t.CAs, c)
+			}
+		}
+	}
+	for _, i := range failing {
+		err := VerifyChain(hosts[i], chains[i], t.CAs)
+		if err == nil {
+			continue
+		}
+		t.Kind, t.CAs = TrustPin, nil
+		leaf := chains[i][0]
+		switch {
+		case len(chains[i]) == 1 && bytes.Equal(leaf.RawIssuer, leaf.RawSubject):
+			t.Reason = fmt.Sprintf("the certificate of %s is self-signed (%v)", hosts[i], err)
+		case len(chains[i]) == 1:
+			t.Reason = fmt.Sprintf("%s sent only its own certificate, not the CA that issued it (%v)", hosts[i], err)
+		default:
+			t.Reason = fmt.Sprintf("%s: %v", hosts[i], err)
+		}
+		return t, nil
+	}
+	t.Kind = TrustCA
+	return t, nil
+}
+
 // pinnedConfig accepts a server only if its leaf certificate's SHA-256
-// matches one of pins.
+// matches one of pins, or, if it matches none (a renewed certificate), if
+// the chain verifies against the system roots with the hostname check; then
+// changed (if not nil) is told the new fingerprint.
 //
 // spec: the pin authenticates the server, so the CA chain, expiry, and
-// hostname are not checked. This is the only place Dolly sets
-// InsecureSkipVerify, and only together with the pin check in
-// VerifyConnection (which Go runs on every handshake, resumed ones
-// included).
-func pinnedConfig(host string, pins []string) (*tls.Config, error) {
+// hostname are not checked for a matching leaf. This is the only place
+// Dolly sets InsecureSkipVerify, and only together with VerifyConnection
+// (which Go runs on every handshake, resumed ones included), which accepts
+// only a pinned leaf or a full x509 verification against the system roots.
+func pinnedConfig(host string, pins []string, changed func(string)) (*tls.Config, error) {
 	want := map[string]bool{}
 	for _, p := range pins {
 		fp, err := ParseFingerprint(p)
@@ -123,8 +228,15 @@ func pinnedConfig(host string, pins []string) (*tls.Config, error) {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("the server sent no certificate")
 			}
-			if fp := Fingerprint(cs.PeerCertificates[0]); !want[fp] {
-				return fmt.Errorf("server certificate %s %w", fp, errPinMismatch)
+			fp := Fingerprint(cs.PeerCertificates[0])
+			if want[fp] {
+				return nil
+			}
+			if err := VerifyChain(host, cs.PeerCertificates, nil); err != nil {
+				return fmt.Errorf("server certificate %s %w, and it does not verify against the system CAs (%v)", fp, errPinMismatch, err)
+			}
+			if changed != nil {
+				changed(fp)
 			}
 			return nil
 		},

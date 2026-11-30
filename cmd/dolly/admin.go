@@ -45,6 +45,10 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if abs, err := filepath.Abs(path); err == nil {
+		_, stopPins := watchPins(abs, stdout, false) // a "tls_fingerprint was updated" line among the checks
+		defer stopPins()
+	}
 	res := check.Run(ctx, check.Options{
 		ConfigPath: path, GroupsOnly: *groups, SendTestMail: *sendTest,
 		Out: stdout, Dial: checkDial, SMTP: notifyOptions,
@@ -153,13 +157,15 @@ func runFetchCert(args []string, stdout, stderr io.Writer) int {
 		"issuer, validity, and SHA-256 fingerprint of each certificate, and a tls_fingerprint line for the\n"+
 		"leaf. Compare the fingerprint with the server's own certificate (another channel) before you pin it.\n\n"+
 		"With --source (once per DC) and/or --target, it writes the config instead, after confirmation:\n"+
-		"--source replaces source.urls with the given URLs and source.tls_fingerprint with their leaf\n"+
-		"fingerprints; --target sets target.url, target.tls_fingerprint, and start_tls (true for ldap://).\n"+
-		"ca_file is removed on a side that gets pins. Without a terminal, --yes is required.", stderr, "")
+		"--source replaces source.urls; --target sets target.url and start_tls (true for ldap://). Per\n"+
+		"side, Dolly decides how to verify the servers: chains that verify against the system CAs need\n"+
+		"no ca_file and no tls_fingerprint (both are removed); else, if the leaves verify against the CA\n"+
+		"certificates the servers sent, those go to source-ca.pem or target-ca.pem beside the config as\n"+
+		"ca_file; else the leaves are pinned (tls_fingerprint). Without a terminal, --yes is required.", stderr, "")
 	out := fs.String("out", "", "also write the chain as PEM to this file (for ca_file); an existing file is never overwritten")
 	var sources stringList
-	fs.Var(&sources, "source", "write this DC and its pin to the config (replaces source.urls); repeat once per DC")
-	targetURL := fs.String("target", "", "write this URL and its pin to the config as target.url")
+	fs.Var(&sources, "source", "write this DC to the config (replaces source.urls); repeat once per DC")
+	targetURL := fs.String("target", "", "write this URL to the config as target.url")
 	cfgPath := fs.String("config", "", "config file to write (with --source or --target)")
 	yes := fs.Bool("yes", false, "write the config without asking")
 	var rawURL string

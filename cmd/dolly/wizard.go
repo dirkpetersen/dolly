@@ -8,12 +8,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -218,10 +215,9 @@ func splitList(v string) []string {
 }
 
 // servers asks for server URLs, fetches each chain (no credentials), and
-// asks whether to trust the leaf certificates. It returns the URLs and,
-// if trusted, their pins; nil pins keep the existing ca_file/pins, which is
-// offered only for the same servers as now (keepFor, nil without any).
-func (w *wizard) servers(def []string, multi bool, keepFor []string) (urls, pins []string, err error) {
+// decides how the section verifies them (ldapconn.DecideTrust). Nothing is
+// asked about trust: the decision and its reason are printed.
+func (w *wizard) servers(def []string, multi bool, section string) ([]string, ldapconn.Trust, error) {
 	label := "Server URL (ldaps://host, or ldap://host for StartTLS)"
 	if multi {
 		label = "Server URLs, comma-separated (ldaps://host, or ldap://host for StartTLS)"
@@ -243,40 +239,39 @@ func (w *wizard) servers(def []string, multi bool, keepFor []string) (urls, pins
 			return nil
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, ldapconn.Trust{}, err
 		}
-		urls, pins = splitList(v), nil
-		fetched := true
-		for _, u := range urls {
-			chain, err := fetchAndPrint(w.ctx, u, w.out, w.out)
-			if err != nil {
-				fetched = false
-				break
-			}
-			pins = appendNew(pins, ldapconn.Fingerprint(chain[0]))
-		}
-		fmt.Fprintln(w.out)
+		urls := splitList(v)
 		def = urls
-		if !fetched {
-			fmt.Fprintln(w.out, "  Could not fetch the certificate. (A plaintext target, ldap:// without StartTLS, can't be set up here: edit dolly.yaml by hand.)")
+		t, err := trustSide(w.ctx, urls, w.out, w.out)
+		if err != nil {
+			fmt.Fprintln(w.out, "\n  Could not fetch the certificate. (A plaintext target, ldap:// without StartTLS, can't be set up here: edit dolly.yaml by hand.)")
 			if ok, err := w.yes("Enter the URLs again? (No ends dolly config)"); err != nil || !ok {
 				if err == nil {
 					err = errAbort
 				}
-				return nil, nil, err
+				return nil, ldapconn.Trust{}, err
 			}
 			continue
 		}
-		if ok, err := w.yesDefault("Trust these certificates (they become tls_fingerprint, and ca_file is removed)?"); err != nil || ok {
-			return urls, pins, err
+		mark := "✓"
+		if t.Kind == ldapconn.TrustPin {
+			mark = "!"
 		}
-		if keepFor != nil && sameServers(urls, keepFor) {
-			if ok, err := w.yes("Keep the existing ca_file/tls_fingerprint instead?"); err != nil || ok {
-				return urls, nil, err
-			}
-		}
-		fmt.Fprintln(w.out, "  Enter the URLs again.")
+		fmt.Fprintf(w.out, "  %s TLS: %s\n", mark, trustText(section, t))
+		return urls, t, nil
 	}
+}
+
+// bindPins are the pins the wizard's bind test uses before any file is
+// written: none for the system CAs; else the leaves just fetched (for
+// ldapconn.TrustCA the CA file doesn't exist yet, and the leaves verified
+// against those CAs).
+func bindPins(t ldapconn.Trust) []string {
+	if t.Kind == ldapconn.TrustSystem {
+		return nil
+	}
+	return t.Pins
 }
 
 // movedFile describes a password file that moves to name in dir, or "".
@@ -285,37 +280,6 @@ func movedFile(resolved, raw, dir, name string) string {
 		return ""
 	}
 	return raw + " -> " + name + " (the old file is left in place)"
-}
-
-// sameServers reports whether a and b name the same host:port set (default
-// ports filled in, case-insensitive).
-func sameServers(a, b []string) bool {
-	norm := func(list []string) string {
-		var out []string
-		for _, raw := range list {
-			u, err := url.Parse(raw)
-			if err != nil {
-				return "\x00"
-			}
-			port := u.Port()
-			if port == "" {
-				port = map[string]string{"ldap": "389", "ldaps": "636"}[strings.ToLower(u.Scheme)]
-			}
-			out = appendNew(out, strings.ToLower(net.JoinHostPort(u.Hostname(), port)))
-		}
-		slices.Sort(out)
-		return strings.Join(out, " ")
-	}
-	return norm(a) == norm(b)
-}
-
-// tlsOptions are the TLS settings a side has after the wizard: the new
-// pins, or the existing ca_file/pins.
-func tlsOptions(pins []string, caFile string, oldPins []string) (string, []string) {
-	if pins != nil {
-		return "", pins
-	}
-	return caFile, oldPins
 }
 
 // bind asks for a bind name and password and tests them at once with
@@ -448,7 +412,8 @@ func mappingFor(rfc2307 bool, uidSrc string) (users, groups *yaml.Node, err erro
 
 func runConfigWizard(args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("config", "Create or edit the config interactively: the AD and target servers (their certificates are\n"+
-		"fetched and pinned after you confirm them), the bind names and passwords (tested at once; the\n"+
+		"fetched and the trust is decided automatically: system CAs, a ca_file with the CAs\n"+
+		"the servers send, or a pin), the bind names and passwords (tested at once; the\n"+
 		"passwords go to ad.secret and ldap.secret, mode 0600), the bases, and the group schema. Nothing\n"+
 		"is written until you confirm the summary; then dolly check runs. Needs a terminal.", stderr, "")
 	cfgPath := fs.String("config", "", "config file to create or edit (default: the config dolly finds, else $XDG_CONFIG_HOME/dolly/dolly.yaml)")
@@ -524,15 +489,10 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	if exists {
 		srcDef = cur.Source.URLs
 	}
-	var srcKeep []string
-	if exists && (cur.Source.CAFile != "" || len(cur.Source.TLSFingerprint) > 0) {
-		srcKeep = cur.Source.URLs
-	}
-	srcURLs, srcPins, err := w.servers(srcDef, true, srcKeep)
+	srcURLs, srcTrust, err := w.servers(srcDef, true, "source")
 	if err != nil {
 		return err
 	}
-	srcCA, srcTLS := tlsOptions(srcPins, cur.Source.CAFile, cur.Source.TLSFingerprint)
 
 	header(2, "Source bind account")
 	keep := ""
@@ -559,7 +519,7 @@ func configWizard(cfgFlag string, out io.Writer) error {
 			var last error
 			invalid := false
 			for _, u := range srcURLs {
-				c, err := checkDial(w.ctx, ldapconn.Options{URL: u, StartTLS: ldapconn.Scheme(u) == "ldap", CAFile: srcCA, Pins: srcTLS,
+				c, err := checkDial(w.ctx, ldapconn.Options{URL: u, StartTLS: ldapconn.Scheme(u) == "ldap", Pins: bindPins(srcTrust),
 					Timeout: timeout, BindDN: name, Password: pw})
 				if err != nil {
 					last = fmt.Errorf("%s: %w", u, err)
@@ -626,17 +586,12 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	if exists {
 		tgtDef = []string{cur.Target.URL}
 	}
-	var tgtKeep []string
-	if exists && (cur.Target.CAFile != "" || len(cur.Target.TLSFingerprint) > 0) {
-		tgtKeep = tgtDef
-	}
-	tgtURLs, tgtPins, err := w.servers(tgtDef, false, tgtKeep)
+	tgtURLs, tgtTrust, err := w.servers(tgtDef, false, "target")
 	if err != nil {
 		return err
 	}
 	tgtURL := tgtURLs[0]
 	startTLS := ldapconn.Scheme(tgtURL) == "ldap"
-	tgtCA, tgtTLS := tlsOptions(tgtPins, cur.Target.CAFile, cur.Target.TLSFingerprint)
 
 	header(5, "Target bind account")
 	keep = ""
@@ -646,7 +601,7 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	tgtBind, tgtPw, tgtConn, err := w.bind("Bind DN (for example cn=admin,dc=example,dc=org)", def("target", "bind_dn"), keep,
 		func(raw string) (string, error) { return raw, validDN(raw) },
 		func(name, pw string) (check.Conn, error) {
-			return checkDial(w.ctx, ldapconn.Options{URL: tgtURL, StartTLS: startTLS, CAFile: tgtCA, Pins: tgtTLS,
+			return checkDial(w.ctx, ldapconn.Options{URL: tgtURL, StartTLS: startTLS, Pins: bindPins(tgtTrust),
 				Timeout: timeout, BindDN: name, Password: pw})
 		})
 	if err != nil {
@@ -778,13 +733,14 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	if emptyMember != "" {
 		tgt.edits = append(tgt.edits, pinEdit{"empty_group_member", scalar("!!str", emptyMember), true})
 	}
-	if srcPins != nil {
-		src.remove = []string{"ca_file"}
-		src.edits = append(src.edits, pinEdit{"tls_fingerprint", flowList(srcPins, true), true})
-	}
-	if tgtPins != nil {
-		tgt.remove = []string{"ca_file"}
-		tgt.edits = append(tgt.edits, pinEdit{"tls_fingerprint", flowList(tgtPins, true), true})
+	certs := map[string][]byte{}
+	for _, side := range []struct {
+		s *pinSide
+		t ldapconn.Trust
+	}{{&src, srcTrust}, {&tgt, tgtTrust}} {
+		if name, data := applyTrust(side.s, side.t); name != "" {
+			certs[name] = data
+		}
 	}
 	sides := []pinSide{src, tgt}
 	if mappingChanged {
@@ -801,23 +757,17 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	}
 
 	// Summary, without passwords.
-	trust := func(pins []string) string {
-		if pins == nil {
-			return "existing ca_file/tls_fingerprint kept"
-		}
-		return "tls_fingerprint " + strings.Join(pins, ", ") + " (ca_file removed)"
-	}
 	mapping := "unchanged"
 	if mappingChanged {
 		mapping = "mapping.users and mapping.groups rewritten from the template (custom attributes are lost)"
 	}
 	fmt.Fprintf(out, "\nSummary\n")
 	for _, l := range [][2]string{
-		{"source.urls", strings.Join(srcURLs, ", ")}, {"source TLS", trust(srcPins)}, {"source.bind_dn", srcBind},
+		{"source.urls", strings.Join(srcURLs, ", ")}, {"source TLS", trustText("source", srcTrust)}, {"source.bind_dn", srcBind},
 		{"source password", "written to " + filepath.Join(dir, "ad.secret")}, {"source.bind_password_file", movedFile(cur.Source.BindPasswordFile, def("source", "bind_password_file"), dir, "ad.secret")},
 		{"source.groups_base", strings.Join(groupsBase, "; ")}, {"source.groups_filter", groupsFilter},
 		{"source.users_base", strings.Join(usersBase, "; ")}, {"source.sync_non_members", fmt.Sprint(syncNonMembers)},
-		{"target.url", fmt.Sprintf("%s (start_tls %v)", tgtURL, startTLS)}, {"target TLS", trust(tgtPins)}, {"target.bind_dn", tgtBind},
+		{"target.url", fmt.Sprintf("%s (start_tls %v)", tgtURL, startTLS)}, {"target TLS", trustText("target", tgtTrust)}, {"target.bind_dn", tgtBind},
 		{"target password", "written to " + filepath.Join(dir, "ldap.secret")}, {"target.bind_password_file", movedFile(cur.Target.BindPasswordFile, def("target", "bind_password_file"), dir, "ldap.secret")},
 		{"target.users_base", bases["users_base"]}, {"target.groups_base", bases["groups_base"]}, {"target.state_base", bases["state_base"]},
 		{"group schema", schema}, {"empty_group_member", emptyMember}, {"uid from", uidSrc}, {"mapping", mapping}, {"notify", notifyNote},
@@ -837,10 +787,16 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := writeConfigSet(realPath, path, edited, map[string]string{"ad.secret": srcPw, "ldap.secret": tgtPw}); err != nil {
+	if err := writeConfigSet(realPath, path, edited, map[string]string{"ad.secret": srcPw, "ldap.secret": tgtPw}, certs); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Wrote %s, %s, and %s.\n\nRunning dolly check:\n", path, filepath.Join(dir, "ad.secret"), filepath.Join(dir, "ldap.secret"))
+	fmt.Fprintf(out, "Wrote %s, %s, and %s.\n", path, filepath.Join(dir, "ad.secret"), filepath.Join(dir, "ldap.secret"))
+	for _, name := range []string{"source-ca.pem", "target-ca.pem"} {
+		if certs[name] != nil {
+			fmt.Fprintf(out, "Wrote %s.\n", filepath.Join(dir, name))
+		}
+	}
+	fmt.Fprintf(out, "\nRunning dolly check:\n")
 	res := check.Run(w.ctx, check.Options{ConfigPath: path, Out: out, Dial: checkDial, SMTP: notifyOptions})
 	if res.Failed > 0 {
 		fmt.Fprintln(out, "\nThe notify section is not part of dolly config; edit it by hand.")
@@ -857,14 +813,14 @@ func configWizard(cfgFlag string, out io.Writer) error {
 // and the password files (names in configPath's directory) atomically,
 // validates the config, and on failure restores every file as it was.
 // Signals are held off while it writes; one that came ends the run after.
-func writeConfigSet(realPath, configPath string, data []byte, secrets map[string]string) error {
+func writeConfigSet(realPath, configPath string, data []byte, secrets map[string]string, certs map[string][]byte) error {
 	dir := filepath.Dir(configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	err := writeConfigFiles(realPath, configPath, data, secrets)
+	err := writeConfigFiles(realPath, configPath, data, secrets, certs)
 	signal.Stop(sig)
 	select {
 	case <-sig:
@@ -876,18 +832,30 @@ func writeConfigSet(realPath, configPath string, data []byte, secrets map[string
 	return err
 }
 
-func writeConfigFiles(realPath, configPath string, data []byte, secrets map[string]string) error {
+// writeConfigFiles writes the config, the password files (0600), and the
+// CA files (0644), all in configPath's directory.
+func writeConfigFiles(realPath, configPath string, data []byte, secrets map[string]string, certs map[string][]byte) error {
 	dir := filepath.Dir(configPath)
 
 	type file struct {
 		path    string
 		data    []byte
+		mode    os.FileMode // 0: writeConfigFile's mode (0600, or stricter as before)
 		old     []byte
 		existed bool
 	}
 	files := []*file{{path: realPath, data: data}}
 	for name, pw := range secrets {
 		files = append(files, &file{path: filepath.Join(dir, name), data: []byte(pw + "\n")})
+	}
+	for name, pem := range certs { // public certificates, readable like any CA bundle
+		files = append(files, &file{path: filepath.Join(dir, name), data: pem, mode: 0o644})
+	}
+	write := func(f *file, data []byte) error {
+		if f.mode != 0 {
+			return writeFileAtomic(f.path, data, f.mode)
+		}
+		return writeConfigFile(f.path, data)
 	}
 	for _, f := range files {
 		old, err := os.ReadFile(f.path)
@@ -900,7 +868,7 @@ func writeConfigFiles(realPath, configPath string, data []byte, secrets map[stri
 		var errs error
 		for _, f := range files {
 			if f.existed {
-				errs = errors.Join(errs, writeConfigFile(f.path, f.old))
+				errs = errors.Join(errs, write(f, f.old))
 			} else if err := os.Remove(f.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				errs = errors.Join(errs, err)
 			}
@@ -908,7 +876,7 @@ func writeConfigFiles(realPath, configPath string, data []byte, secrets map[stri
 		return errs
 	}
 	for _, f := range files {
-		if err := writeConfigFile(f.path, f.data); err != nil {
+		if err := write(f, f.data); err != nil {
 			return errors.Join(fmt.Errorf("writing %s: %w", f.path, err), restore())
 		}
 	}

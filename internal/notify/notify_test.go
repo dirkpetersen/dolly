@@ -49,6 +49,7 @@ func TestDecide(t *testing.T) {
 		{"always with changes", "always", nil, Outcome{Changed: true}, []Reason{ReasonChanges, ReasonAlways}},
 		{"held lock never mails", "always", failing, Outcome{Held: true, Failure: "x", Changed: true, BrokeLock: true}, nil},
 		{"stale lock broken", "failure", nil, Outcome{BrokeLock: true}, []Reason{ReasonStaleLock}},
+		{"certificate pin updated", "failure", nil, Outcome{PinsUpdated: true}, []Reason{ReasonPinUpdated}},
 		{"warnings appeared", "failure", nil, Outcome{WarningsKnown: true, WarningsHash: "abc", WarningsKey: "warnings-hash"}, []Reason{ReasonWarnings}},
 		{"warnings unchanged", "failure", []string{"warnings-hash=abc"}, Outcome{WarningsKnown: true, WarningsHash: "abc", WarningsKey: "warnings-hash"}, nil},
 		{"warnings changed", "failure", []string{"warnings-hash=abc"}, Outcome{WarningsKnown: true, WarningsHash: "def", WarningsKey: "warnings-hash"}, []Reason{ReasonWarnings}},
@@ -380,5 +381,14 @@ func TestNotes(t *testing.T) {
 	notes = Notes(context.Background(), notifyCfg(bad), opts(bad), nil, r, &log)
 	if len(notes) != 1 || !strings.Contains(notes[target.StatusNotifyError], "rejected by test") || !strings.Contains(log.String(), "sending the notification") {
 		t.Errorf("notes %v, log %q", notes, log.String())
+	}
+}
+
+func TestComposePinUpdated(t *testing.T) {
+	m := Compose(Decision{Send: true, Reasons: []Reason{ReasonPinUpdated}}, nil,
+		Report{Command: "sync", Host: "h", End: time.Now(), PinsUpdated: []string{"ldaps://dc01.example.edu"}})
+	if m.Subject != "h dolly sync: a server certificate changed" || !strings.Contains(m.Body, "The certificate of ldaps://dc01.example.edu changed") ||
+		!strings.Contains(m.Body, "Outcome:  succeeded") {
+		t.Errorf("%s\n%s", m.Subject, m.Body)
 	}
 }

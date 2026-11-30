@@ -58,7 +58,11 @@ func Dial(ctx context.Context, o Options) (*ldap.Conn, error) {
 	if o.Timeout <= 0 {
 		return nil, errors.New("the network timeout must be positive")
 	}
-	tlsCfg, err := TLSConfig(u.Hostname(), o.CAFile, o.Pins)
+	var changed func(string)
+	if hook := PinChanged; hook != nil {
+		changed = func(fp string) { hook(o.URL, fp) }
+	}
+	tlsCfg, err := tlsConfig(u.Hostname(), o.CAFile, o.Pins, changed)
 	if err != nil {
 		return nil, err
 	}
@@ -150,16 +154,21 @@ func timeoutHint(err error, timeout time.Duration) error {
 
 // TLSConfig returns a TLS config that verifies host against the system
 // roots plus the certificates in caFile (if set). With pins, it instead
-// accepts exactly the servers whose leaf certificate has one of the pinned
-// SHA-256 fingerprints, and checks nothing else.
+// accepts the servers whose leaf certificate has one of the pinned SHA-256
+// fingerprints, or whose chain verifies against the system roots (see
+// pinnedConfig).
 func TLSConfig(host, caFile string, pins []string) (*tls.Config, error) {
+	return tlsConfig(host, caFile, pins, nil)
+}
+
+func tlsConfig(host, caFile string, pins []string, changed func(string)) (*tls.Config, error) {
 	if len(pins) > 0 {
 		if caFile != "" {
 			return nil, errors.New("ca_file and tls_fingerprint can't both be set")
 		}
-		return pinnedConfig(host, pins)
+		return pinnedConfig(host, pins, changed)
 	}
-	pool, err := x509.SystemCertPool()
+	pool, err := SystemRoots()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
@@ -191,7 +200,7 @@ func explainTLS(err error, rawURL, caFile string) error {
 	case errors.As(err, &hn), strings.Contains(err.Error(), "certificate is valid for"):
 		hint = "connect by a name the certificate lists, or set tls_fingerprint"
 	case errors.Is(err, errPinMismatch):
-		hint = "the server's certificate changed, or this is not the server you pinned"
+		hint = "the server's certificate changed and is not from a CA the system trusts, or this is not the server you pinned"
 	}
 	var cve *tls.CertificateVerificationError
 	if errors.As(err, &cve) && len(cve.UnverifiedCertificates) > 0 {

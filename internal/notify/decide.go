@@ -22,6 +22,7 @@ const (
 	ReasonFailureChanged Reason = "failure-changed" // the failure persists but differs from the one last mailed
 	ReasonReminder       Reason = "reminder"        // the failure persists and remind_every has passed
 	ReasonStaleLock      Reason = "stale-lock"      // this run broke a stale run lock
+	ReasonPinUpdated     Reason = "pin-updated"     // a pinned server's certificate changed and verified against the system CAs
 	ReasonRecovered      Reason = "recovered"       // a run succeeded after a failure
 	ReasonChanges        Reason = "changes"         // on: changes or always, and the run applied changes
 	ReasonWarnings       Reason = "warnings"        // the warnings list (ignored entries, conflicts, ...) changed
@@ -39,6 +40,9 @@ type Outcome struct {
 	Changed bool
 	// BrokeLock: the run broke a stale run lock (a crashed run before it).
 	BrokeLock bool
+	// PinsUpdated: a pinned server's certificate changed, verified against
+	// the system CAs, and its tls_fingerprint was updated.
+	PinsUpdated bool
 	// Held: another run held the lock; such a run never sends mail.
 	Held bool
 	// WarningsKnown: the run got as far as planning, so WarningsHash is
@@ -84,8 +88,8 @@ func (d Decision) Has(r Reason) bool {
 //     every remind_every while it persists, and one "recovered" mail when a
 //     run succeeds after a failure. The failure clock is failure-notified,
 //     which only failure mails set: a changes or warnings mail sent during
-//     a failure doesn't postpone the reminder. Breaking a stale lock is
-//     always mailed too.
+//     a failure doesn't postpone the reminder. Breaking a stale lock and
+//     an updated certificate pin are always mailed too.
 //   - on: changes also mails when the run applied changes; on: always mails
 //     every run.
 //   - A changed warnings list (hash differs from the stored note) is
@@ -127,6 +131,9 @@ func Decide(on string, remindEvery time.Duration, before []string, o Outcome) De
 	}
 	if o.BrokeLock {
 		add(ReasonStaleLock)
+	}
+	if o.PinsUpdated {
+		add(ReasonPinUpdated)
 	}
 	if o.Changed && (on == "changes" || on == "always") {
 		add(ReasonChanges)

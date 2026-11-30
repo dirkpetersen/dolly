@@ -317,7 +317,9 @@ func plan(cmd, cfgPath, fix string, dryRun, force bool, sh show, ov overrides, o
 		snaps, err = fixture.Load(fix, cfg, opt.ReadADUsers(cfg))
 	} else {
 		ctx, cleanup := runContext(cfg)
+		_, stopPins := watchPins(cfg.Path, stderr, true)
 		snaps, err = readLive(ctx, cfg, opt, stderr, stderr)
+		stopPins()
 		cleanup()
 	}
 	if err != nil {
@@ -380,6 +382,11 @@ func realRun(cmd string, cfg *config.Config, force bool, sh show, opt planner.Op
 	capture := &lockedBuffer{}
 	rawErr := stderr // progress lines go here only: they stay out of cn=status and the mail
 	stdout, stderr = io.MultiWriter(stdout, capture), io.MultiWriter(stderr, capture)
+	// A renewed certificate of a pinned server that verifies against the
+	// system CAs is accepted and its pin updated; the warning is captured,
+	// so it is in cn=status and the mail.
+	pins, stopPins := watchPins(cfg.Path, stderr, false)
+	defer stopPins()
 	sb := cfg.Target.StateBase
 	conn, err := dialWriter(cfg)
 	if err != nil {
@@ -426,7 +433,7 @@ func realRun(cmd string, cfg *config.Config, force bool, sh show, opt planner.Op
 		notes := func(before []string) map[string]string {
 			r := notify.Report{
 				Command: cmd, ConfigPath: cfg.Path, Start: start, End: end, Failure: failure,
-				Changed: res != nil && res.Applied > 0, Plan: p, Output: capture.String(),
+				Changed: res != nil && res.Applied > 0, Plan: p, Output: capture.String(), PinsUpdated: pins.URLs(),
 			}
 			if lock != nil {
 				r.BrokeLock = lock.Broke
@@ -815,6 +822,8 @@ func runUnlock(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dolly unlock: %v\n", err)
 		return exitError
 	}
+	_, stopPins := watchPins(cfg.Path, stderr, false)
+	defer stopPins()
 	conn, err := dialWriter(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "dolly unlock: %v\n", err)
