@@ -35,6 +35,9 @@ func cfg(t testing.TB, mod ...func(*config.Config)) *config.Config {
 		t.Fatal(err)
 	}
 	adUID(c) // the AD objects of these tests carry uid; the sAMAccountName default is tested in config and cmd/dolly
+	// Most rules are written for a run that reads the users base; the
+	// default (members only) is tested with membersOnly.
+	c.Source.SyncNonMembers = true
 	for _, m := range mod {
 		m(c)
 	}
@@ -133,7 +136,7 @@ func containers() []*model.Entry {
 
 type world struct {
 	ad     []*model.ADObject
-	upgs   []*model.ADObject // the UPG search (source.upg, from: ad)
+	upgs   []*model.ADObject // the UPG search (upg.from: ad)
 	target []*model.Entry
 }
 

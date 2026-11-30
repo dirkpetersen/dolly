@@ -17,9 +17,10 @@ func TestOverrideFlags(t *testing.T) {
 	}{
 		{[]string{"sync", "--upg-prefix", "", "--config", template}, 1, "must not be empty"},
 		{[]string{"sync", "--upg-prefix", "u-{{ .uid }}", "--config", template}, 1, "must not contain {{"},
-		{[]string{"adopt", "--only-group-members", "--config", template}, 1, "flag provided but not defined"},
+		{[]string{"sync", "--only-group-members", "--config", template}, 1, "--only-group-members was removed: it is now the default; use --sync-non-members to sync every user in source.users_base"},
+		{[]string{"adopt", "--sync-non-members", "--config", template}, 1, "flag provided but not defined"},
 		{[]string{"adopt", "--upg-prefix", "u-", "--config", template}, 1, "flag provided but not defined"},
-		{[]string{"sync", "-h"}, 0, "--only-group-members"},
+		{[]string{"sync", "-h"}, 0, "--sync-non-members"},
 		{[]string{"sync", "-h"}, 0, "--upg-prefix"},
 	} {
 		code, _, errs := runCLI(tc.args...)
@@ -29,11 +30,12 @@ func TestOverrideFlags(t *testing.T) {
 	}
 }
 
-// --only-group-members plans user entries only for the group members
-// (jdoe and asmith; nogid is in no group) and prints the summary line.
-func TestOnlyGroupMembersFlag(t *testing.T) {
+// By default a sync plans user entries only for the group members (jdoe
+// and asmith; nogid is in no group) and prints the summary line;
+// --sync-non-members reads the users base.
+func TestSyncNonMembersFlag(t *testing.T) {
 	template := templateCopy(t)
-	code, out, errs := runCLI("sync", "--dry-run", "-v", "--only-group-members", "--config", template, "--fixture", "testdata/fixture.yaml")
+	code, out, errs := runCLI("sync", "--dry-run", "-v", "--config", template, "--fixture", "testdata/fixture.yaml")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errs)
 	}
@@ -45,15 +47,25 @@ func TestOnlyGroupMembersFlag(t *testing.T) {
 	if strings.Contains(out, "CN=No Gid") {
 		t.Errorf("nogid is in no group and must not be listed:\n%s", out)
 	}
-	// Default: the users base is read, and nogid is listed as ignored.
-	_, out, _ = runCLI("sync", "--dry-run", "-v", "--config", template, "--fixture", "testdata/fixture.yaml")
+	// --sync-non-members: the users base is read, and nogid is listed as ignored.
+	_, out, _ = runCLI("sync", "--dry-run", "-v", "--sync-non-members", "--config", template, "--fixture", "testdata/fixture.yaml")
 	if strings.Contains(out, "Users: only group members") || !strings.Contains(out, "AD: 3 users") || !strings.Contains(out, "CN=No Gid") {
-		t.Errorf("default run changed:\n%s", out)
+		t.Errorf("--sync-non-members run:\n%s", out)
+	}
+	// It needs a users base.
+	path := templateCopy(t)
+	data, _ := os.ReadFile(path)
+	s := strings.Replace(string(data), "    - OU=People,DC=example,DC=edu\n", "", 1)
+	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := runCLI("sync", "--dry-run", "--sync-non-members", "--config", path, "--fixture", "testdata/fixture.yaml"); code != 1 || !strings.Contains(errs, "source.users_base: required with source.sync_non_members: true") {
+		t.Errorf("no users_base: exit %d, %s", code, errs)
 	}
 }
 
-// --upg-prefix u- plans the same gidNumbers as the gid_from_upg config
-// block of docs/operations/gid-from-upg.md with when: always.
+// --upg-prefix u- plans the same gidNumbers as the upg config block of
+// docs/operations/gid-from-upg.md with when: always.
 func TestUPGPrefixEqualsConfigBlock(t *testing.T) {
 	dir := t.TempDir()
 	fix := filepath.Join(dir, "upg.yaml")
@@ -76,25 +88,25 @@ target: {entries: []}
 	}
 	block := strings.NewReplacer(
 		"required: [sAMAccountName, uidNumber, gidNumber]", "required: [sAMAccountName, uidNumber]",
-		"    # gid_from_upg:  ", "    gid_from_upg:    ",
-		"    #   group_name: 'u-{{ .uid }}'  ", "      group_name: 'u-{{ .uid }}'    ",
-		"    #   when: missing  ", "      when: always     ",
+		"\n# upg:  ", "\nupg:    ",
+		"#   group_name: 'u-{{ .uid }}'  ", "  group_name: 'u-{{ .uid }}'    ",
+		"#   when: missing  ", "  when: always     ",
 	).Replace(string(data))
-	if !strings.Contains(block, "\n    gid_from_upg:") || !strings.Contains(block, "when: always") {
+	if !strings.Contains(block, "\nupg:") || !strings.Contains(block, "\n  when: always") {
 		t.Fatal("template layout changed: update this test")
 	}
 	withBlock := filepath.Join(dir, "block.yaml")
 	if err := os.WriteFile(withBlock, []byte(block), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"sync", "--dry-run", "-v", "--users", "--fixture", fix, "--config"}
+	args := []string{"sync", "--dry-run", "-v", "--users", "--sync-non-members", "--fixture", fix, "--config"}
 	_, viaBlock, errs := runCLI(append(args, withBlock)...)
 	code, viaFlag, errs2 := runCLI(append(args, templateCopy(t), "--upg-prefix", "u-")...)
 	if code != 0 {
 		t.Fatalf("exit %d: %s %s", code, errs, errs2)
 	}
 	note, rest, _ := strings.Cut(viaFlag, "\n")
-	if note != "--upg-prefix u-: gidNumber from the AD group named u-<uid> (gid_from_upg, when: always)" || rest != viaBlock {
+	if note != "--upg-prefix u-: gidNumber from the AD group named u-<uid> (upg.group_name, when: always)" || rest != viaBlock {
 		t.Errorf("flag and config block differ\nflag:\n%s\nblock:\n%s", viaFlag, viaBlock)
 	}
 	for _, tc := range []struct{ name, want string }{
@@ -106,9 +118,9 @@ target: {entries: []}
 			t.Errorf("%s: output lacks %q", tc.name, tc.want)
 		}
 	}
-	// A config that has gid_from_upg already: the flag replaces it, and says so.
+	// A config that has upg.group_name already: the flag replaces it, and says so.
 	_, out, _ := runCLI(append(args, withBlock, "--upg-prefix", "x-")...)
-	if !strings.Contains(out, "replaces mapping.users.gid_from_upg of the config for this run") || !strings.Contains(out, "gidNumber: 100;") {
+	if !strings.Contains(out, "replaces upg.group_name of the config for this run") || !strings.Contains(out, "gidNumber: 100;") {
 		t.Errorf("replace:\n%s", out)
 	}
 }

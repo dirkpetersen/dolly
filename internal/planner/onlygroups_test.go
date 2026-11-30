@@ -41,7 +41,7 @@ func TestRuleOnlyGroups(t *testing.T) {
 		opt  Options
 	}{
 		{"users base read", nil, both},
-		{"only group members", []func(*config.Config){onlyMembers}, both},
+		{"only group members", []func(*config.Config){membersOnly}, both},
 		{"groups only", nil, Options{Groups: true}},
 		{"rfc2307", []func(*config.Config){uidOnly}, both},
 	} {
@@ -74,12 +74,12 @@ func TestRuleOnlyGroups(t *testing.T) {
 	}
 }
 
-// Rule (--only-groups with gid_from_upg): the u-<uid> group is not listed,
+// Rule (--only-groups with upg.group_name): the u-<uid> group is not listed,
 // so it gets no operations, but it still gives the user its gidNumber.
 func TestRuleOnlyGroupsGIDFromUPG(t *testing.T) {
-	c := cfg(t, onlyMembers, func(c *config.Config) {
+	c := cfg(t, membersOnly, func(c *config.Config) {
 		c.Mapping.Users.Required = []string{"uid", "uidNumber"}
-		c.Mapping.Users.GIDFromUPG = &config.GIDFromUPG{GroupName: "u-{{ .uid }}", When: config.GIDWhenAlways}
+		c.UPG.GroupName, c.UPG.When = "u-{{ .uid }}", config.GIDWhenAlways
 	})
 	upg := mkGroup(20, "u-jdoe")
 	upg.Attrs["gidNumber"] = []string{"7001"}

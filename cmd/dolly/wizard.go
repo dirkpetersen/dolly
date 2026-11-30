@@ -139,6 +139,47 @@ func required(v string) error {
 	return nil
 }
 
+// askBases asks for a list of DNs separated by ";". Enter keeps cur; "-"
+// clears an optional list.
+func (w *wizard) askBases(label string, cur []string, required bool) ([]string, error) {
+	split := func(v string) []string {
+		var out []string
+		for _, p := range strings.Split(v, ";") {
+			if p = strings.TrimSpace(p); p != "" && p != "-" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	v, err := w.ask(label, strings.Join(cur, "; "), func(v string) error {
+		l := split(v)
+		if len(l) == 0 && required {
+			return errors.New("at least one DN is required")
+		}
+		for _, dn := range l {
+			if err := validDN(dn); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return split(v), err
+}
+
+// blockList is a YAML block sequence of plain strings (DNs, one per line).
+func blockList(vals []string) *yaml.Node {
+	n := flowList(vals, false)
+	if len(vals) > 0 { // an empty list stays [] (a block list can't be empty)
+		n.Style = 0
+	}
+	return n
+}
+
+func validFilter(v string) error {
+	_, err := ldap.CompileFilter(v)
+	return err
+}
+
 func validDN(v string) error {
 	if v == "" {
 		return errors.New("a DN is required")
@@ -498,10 +539,14 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	if exists {
 		keep, _ = cur.Source.Password()
 	}
-	usersBase, groupsBase := def("source", "users", "base"), def("source", "groups", "base")
+	// Several source bases go in one answer, separated by ";" (DNs hold commas).
+	var usersBase, groupsBase []string
+	if exists {
+		usersBase, groupsBase = cur.Source.UsersBase, cur.Source.GroupsBase
+	}
 	srcBind, srcPw, srcConn, err := w.bind("Bind name (a DN, a UPN such as svc-dolly@example.edu, or a bare account name)", def("source", "bind_dn"), keep,
 		func(raw string) (string, error) {
-			n := config.BindName(raw, usersBase, groupsBase)
+			n := config.BindName(raw, append(append([]string(nil), usersBase...), groupsBase...)...)
 			if !strings.ContainsAny(n, "=@\\") {
 				return "", fmt.Errorf("%q is a bare name, but no base with DC= parts is known yet; enter it as a UPN (name@domain) or a DN", raw)
 			}
@@ -545,14 +590,35 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	defer srcConn.Close()
 
 	header(3, "Source search bases")
-	if usersBase, err = w.ask("Users base (for example OU=People,DC=example,DC=edu)", usersBase, validDN); err != nil {
+	if groupsBase, err = w.askBases("Groups base OUs (for example OU=Groups,DC=example,DC=edu; separate several with ;)", groupsBase, true); err != nil {
 		return err
 	}
-	w.searchOne(srcConn, "users base", usersBase, cur.Source.Users.Filter)
-	if groupsBase, err = w.ask("Groups base (for example OU=Groups,DC=example,DC=edu)", groupsBase, validDN); err != nil {
+	groupsFilter, err := w.ask("Groups filter", cur.Source.GroupsFilter, validFilter)
+	if err != nil {
 		return err
 	}
-	w.searchOne(srcConn, "groups base", groupsBase, cur.Source.Groups.Filter)
+	for _, b := range groupsBase {
+		w.searchOne(srcConn, "groups base", b, groupsFilter)
+	}
+	if usersBase, err = w.askBases("Users base OUs (optional): leave empty unless you want to sync non-members (sync_non_members, --sync-non-members); group members are found by DN without it. Separate several with ;, - for none", usersBase, false); err != nil {
+		return err
+	}
+	usersFilter, syncNonMembers := cur.Source.UsersFilter, false
+	if len(usersBase) > 0 {
+		ask := w.yes // Enter keeps the current value
+		if cur.Source.SyncNonMembers && exists {
+			ask = w.yesDefault
+		}
+		if syncNonMembers, err = ask("Sync every user in these bases, not only group members (sync_non_members: true)?"); err != nil {
+			return err
+		}
+		if usersFilter, err = w.ask("Users filter", usersFilter, validFilter); err != nil {
+			return err
+		}
+		for _, b := range usersBase {
+			w.searchOne(srcConn, "users base", b, usersFilter)
+		}
+	}
 
 	// 4-6: the target.
 	header(4, "Target server (OpenLDAP)")
@@ -689,12 +755,15 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	// Build the edits.
 	dir := filepath.Dir(path)
 	src := pinSide{section: "source", edits: []pinEdit{
-		{"urls", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: flowList(srcURLs, false).Content}, true},
+		{"urls", blockList(srcURLs), true},
 		{"bind_dn", scalar("!!str", srcBind), true},
 		{"bind_password", scalar("!!str", ""), false},
 		{"bind_password_file", scalar("!!str", "ad.secret"), true},
-		{"users.base", scalar("!!str", usersBase), true},
-		{"groups.base", scalar("!!str", groupsBase), true},
+		{"users_base", blockList(usersBase), true},
+		{"users_filter", scalar("!!str", usersFilter), true},
+		{"groups_base", blockList(groupsBase), true},
+		{"groups_filter", scalar("!!str", groupsFilter), true},
+		{"sync_non_members", scalar("!!bool", fmt.Sprint(syncNonMembers)), true},
 	}}
 	tgt := pinSide{section: "target", edits: []pinEdit{
 		{"url", scalar("!!str", tgtURL), true},
@@ -740,13 +809,14 @@ func configWizard(cfgFlag string, out io.Writer) error {
 	}
 	mapping := "unchanged"
 	if mappingChanged {
-		mapping = "mapping.users and mapping.groups rewritten from the template (custom attributes and gid_from_upg are lost)"
+		mapping = "mapping.users and mapping.groups rewritten from the template (custom attributes are lost)"
 	}
 	fmt.Fprintf(out, "\nSummary\n")
 	for _, l := range [][2]string{
 		{"source.urls", strings.Join(srcURLs, ", ")}, {"source TLS", trust(srcPins)}, {"source.bind_dn", srcBind},
 		{"source password", "written to " + filepath.Join(dir, "ad.secret")}, {"source.bind_password_file", movedFile(cur.Source.BindPasswordFile, def("source", "bind_password_file"), dir, "ad.secret")},
-		{"source.users.base", usersBase}, {"source.groups.base", groupsBase},
+		{"source.groups_base", strings.Join(groupsBase, "; ")}, {"source.groups_filter", groupsFilter},
+		{"source.users_base", strings.Join(usersBase, "; ")}, {"source.sync_non_members", fmt.Sprint(syncNonMembers)},
 		{"target.url", fmt.Sprintf("%s (start_tls %v)", tgtURL, startTLS)}, {"target TLS", trust(tgtPins)}, {"target.bind_dn", tgtBind},
 		{"target password", "written to " + filepath.Join(dir, "ldap.secret")}, {"target.bind_password_file", movedFile(cur.Target.BindPasswordFile, def("target", "bind_password_file"), dir, "ldap.secret")},
 		{"target.users_base", bases["users_base"]}, {"target.groups_base", bases["groups_base"]}, {"target.state_base", bases["state_base"]},

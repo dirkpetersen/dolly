@@ -38,6 +38,19 @@ func templateCopy(t *testing.T) string {
 	return path
 }
 
+// nonMembersCopy is templateCopy with source.sync_non_members: true, for
+// the fixture tests that manage every user in the users base.
+func nonMembersCopy(t *testing.T) string {
+	t.Helper()
+	path := templateCopy(t)
+	data, _ := os.ReadFile(path)
+	s := strings.Replace(string(data), "sync_non_members: false", "sync_non_members: true ", 1)
+	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // TestMain makes sure no test can touch the real environment: install and
 // uninstall get an environment that fails, and systemctl a runner that
 // fails, unless a test sets its own (temp HOME and XDG dirs, fake
@@ -47,6 +60,7 @@ func TestMain(m *testing.M) {
 		return install.Env{}, errors.New("test guard: set installEnv to a temp environment")
 	}
 	systemctl = refuseSystemctl{}
+	claudeDir = func() (string, error) { return "", errors.New("test guard: set claudeDir to a temp dir") }
 	checkDial = func(context.Context, ldapconn.Options) (check.Conn, error) {
 		return nil, errors.New("test guard: set checkDial to a fake")
 	}
@@ -85,7 +99,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestDryRunWithFixture(t *testing.T) {
-	template := templateCopy(t)
+	template := nonMembersCopy(t)
 	code, out, errs := runCLI("sync", "--dry-run", "-v", "--config", template, "--fixture", "testdata/fixture.yaml")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errs)
@@ -199,7 +213,7 @@ target:
 }
 
 func TestGuardExitCode(t *testing.T) {
-	template := templateCopy(t)
+	template := nonMembersCopy(t)
 	dir := t.TempDir()
 	fix := filepath.Join(dir, "empty.yaml")
 	if err := os.WriteFile(fix, []byte("ad: {}\ntarget: {}\n"), 0o644); err != nil {

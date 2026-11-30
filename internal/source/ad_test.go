@@ -1,10 +1,44 @@
 package source
 
 import (
+	"context"
+	"fmt"
 	"testing"
+	"time"
 
+	"github.com/dirkpetersen/dolly"
+	"github.com/dirkpetersen/dolly/internal/config"
+	"github.com/dirkpetersen/dolly/internal/ldapfake"
 	"github.com/dirkpetersen/dolly/internal/model"
 )
+
+// Every base of a list is searched, and an entry under two nested bases
+// counts once.
+func TestSearchSeveralBases(t *testing.T) {
+	cfg, err := config.Parse(dolly.ConfigTemplate, "/x/dolly.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Source.GroupsBase = config.StringList{"OU=Groups,DC=example,DC=edu", "OU=UPG,DC=example,DC=edu", "OU=Sub,OU=Groups,DC=example,DC=edu"}
+	dir, now := ldapfake.New(), time.Now()
+	for _, dn := range []string{"OU=Groups,DC=example,DC=edu", "OU=UPG,DC=example,DC=edu", "OU=Sub,OU=Groups,DC=example,DC=edu"} {
+		dir.Put(dn, map[string][]string{"objectClass": {"organizationalUnit"}}, now)
+	}
+	for i, dn := range []string{"CN=a,OU=Groups,DC=example,DC=edu", "CN=u-a,OU=UPG,DC=example,DC=edu", "CN=b,OU=Sub,OU=Groups,DC=example,DC=edu"} {
+		dir.Put(dn, map[string][]string{"objectClass": {"group"}, "objectGUID": {fmt.Sprintf("%016d", i)}, "name": {dn[3:5]}, "gidNumber": {"100"}}, now)
+	}
+	groups, err := NewAD(dir, "ldaps://dc", cfg).Groups(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 3 {
+		var dns []string
+		for _, g := range groups {
+			dns = append(dns, g.DN)
+		}
+		t.Errorf("got %d groups, want 3: %v", len(groups), dns)
+	}
+}
 
 func TestParseRange(t *testing.T) {
 	for _, tc := range []struct {

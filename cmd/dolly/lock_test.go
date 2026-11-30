@@ -127,7 +127,7 @@ func statusNotes(dir *ldapfake.Dir) string {
 // status, unlock; per-entry errors exit 1; the guard exits 2 and writes
 // nothing but the lock and cn=status.
 func TestRealRun(t *testing.T) {
-	template := templateCopy(t)
+	template := nonMembersCopy(t)
 	t.Run("success", func(t *testing.T) {
 		dir := ldapfake.New()
 		withFake(t, dir, "", false)
@@ -300,7 +300,7 @@ func upgConfig(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := strings.Replace(string(data), "  page_size: 500\n", "  upg:\n    from: users\n  page_size: 500\n", 1)
+	s := string(data) + "\nupg:\n  from: users\n"
 	s = strings.Replace(s, "  state_base: ou=dolly,dc=local", "  upg_base: ou=upg,dc=local\n  state_base: ou=dolly,dc=local", 1)
 	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
 		t.Fatal(err)

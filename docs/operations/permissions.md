@@ -2,7 +2,7 @@
 
 ## Active Directory
 
-A regular, read-only service account is enough for `source.bind_dn`. Dolly never writes to AD — it only binds and searches. The account needs read access to the configured `users.base` and `groups.base`, and to any entries referenced as group members (see [out-of-scope members](../how-it-works/ownership.md#out-of-scope-members)).
+A regular, read-only service account is enough for `source.bind_dn`. Dolly never writes to AD — it only binds and searches. The account needs read access to the configured `users_base` and `groups_base` entries, and to any entries referenced as group members (see [out-of-scope members](../how-it-works/ownership.md#out-of-scope-members)).
 
 ## Target LDAP
 

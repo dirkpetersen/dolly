@@ -122,40 +122,48 @@ func (a *AD) dedupAttrs(in []string) []string {
 // Close closes the connection.
 func (a *AD) Close() error { return a.conn.Close() }
 
-// Users implements Source: a paged subtree search of source.users.
+// Users implements Source: a paged subtree search of each source.users_base.
 func (a *AD) Users(ctx context.Context) ([]*model.ADObject, error) {
-	return a.search(ctx, a.cfg.Source.Users, a.userAttrs, &a.Progress.Users)
+	return a.search(ctx, a.cfg.Source.UsersBase, a.cfg.Source.UsersFilter, a.userAttrs, &a.Progress.Users)
 }
 
-// Groups implements Source: a paged subtree search of source.groups, with
-// every group's members fetched in full by ranged retrieval.
+// Groups implements Source: a paged subtree search of each
+// source.groups_base, with every group's members fetched in full by ranged
+// retrieval.
 func (a *AD) Groups(ctx context.Context) ([]*model.ADObject, error) {
-	return a.search(ctx, a.cfg.Source.Groups, a.groupAttrs, &a.Progress.Groups)
+	return a.search(ctx, a.cfg.Source.GroupsBase, a.cfg.Source.GroupsFilter, a.groupAttrs, &a.Progress.Groups)
 }
 
-// UPGGroups implements Source: a paged subtree search of source.upg (with
-// from: ad), with members fetched like Groups.
+// UPGGroups implements Source: a paged subtree search of each upg.base
+// (with upg.from: ad), with members fetched like Groups.
 func (a *AD) UPGGroups(ctx context.Context) ([]*model.ADObject, error) {
 	if a.cfg.UPGFrom() != config.UPGFromAD {
 		return nil, nil
 	}
-	u := a.cfg.Source.UPG
-	return a.search(ctx, config.Search{Base: u.Base, Filter: u.Filter}, a.groupAttrs, &a.Progress.UPGs)
+	return a.search(ctx, a.cfg.UPG.Base, a.cfg.UPG.Filter, a.groupAttrs, &a.Progress.UPGs)
 }
 
-func (a *AD) search(ctx context.Context, s config.Search, attrs []string, count *atomic.Int64) ([]*model.ADObject, error) {
-	req := ldap.NewSearchRequest(s.Base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, s.Filter, attrs, nil)
-	entries, err := ldapconn.SearchPaged(ctx, a.conn, req, a.cfg.Source.PageSize, count)
-	if err != nil {
-		return nil, fmt.Errorf("AD %s: searching %s with %s: %w", a.URL, s.Base, s.Filter, err)
-	}
-	out := make([]*model.ADObject, 0, len(entries))
-	for _, e := range entries {
-		o, err := a.object(ctx, e)
+// search runs one paged search per base and merges the results; an entry
+// found under two bases (nested bases) counts once, by objectGUID.
+func (a *AD) search(ctx context.Context, bases []string, filter string, attrs []string, count *atomic.Int64) ([]*model.ADObject, error) {
+	var out []*model.ADObject
+	seen := map[string]bool{}
+	for _, base := range bases {
+		req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
+		entries, err := ldapconn.SearchPaged(ctx, a.conn, req, a.cfg.Source.PageSize, count)
 		if err != nil {
-			return nil, fmt.Errorf("AD %s: searching %s: %w", a.URL, s.Base, err)
+			return nil, fmt.Errorf("AD %s: searching %s with %s: %w", a.URL, base, filter, err)
 		}
-		out = append(out, o)
+		for _, e := range entries {
+			o, err := a.object(ctx, e)
+			if err != nil {
+				return nil, fmt.Errorf("AD %s: searching %s: %w", a.URL, base, err)
+			}
+			if !seen[o.GUID] {
+				seen[o.GUID] = true
+				out = append(out, o)
+			}
+		}
 	}
 	return out, nil
 }
@@ -223,7 +231,7 @@ feed:
 // exist in this domain, and (nil, true, nil) if it exists but matches
 // neither filter.
 func (a *AD) lookupOne(ctx context.Context, dn string) (*model.ADObject, bool, error) {
-	for _, filter := range []string{a.cfg.Source.Users.Filter, a.cfg.Source.Groups.Filter} {
+	for _, filter := range []string{a.cfg.Source.UsersFilter, a.cfg.Source.GroupsFilter} {
 		req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 0, 0, false, filter, a.lookupAttrs, nil)
 		entries, err := ldapconn.Search(ctx, a.conn, req)
 		switch {

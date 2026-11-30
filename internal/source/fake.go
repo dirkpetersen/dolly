@@ -14,7 +14,7 @@ import (
 type Fake struct {
 	InScopeUsers  []*model.ADObject
 	InScopeGroups []*model.ADObject
-	UPGs          []*model.ADObject // the UPG search (source.upg, from: ad)
+	UPGs          []*model.ADObject // the UPG search (upg.from: ad)
 	Others        []*model.ADObject
 	Filtered      []*model.ADObject
 	Err           error

@@ -27,7 +27,7 @@ type ADObject struct {
 	// InScope is true for objects found by the configured user or group
 	// search, false for objects fetched by DN because a group referenced them.
 	InScope bool `yaml:"-" json:"-"`
-	// UPG is true for groups found by the UPG search (source.upg, from: ad).
+	// UPG is true for groups found by the UPG search (upg.from: ad).
 	UPG bool `yaml:"-" json:"-"`
 }
 

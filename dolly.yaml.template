@@ -12,18 +12,13 @@ source:
   bind_dn: CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu   # or a UPN (svc-dolly@example.edu), or a bare name (svc-dolly: the domain comes from the base's DC= parts; EXAMPLE\svc-dolly stays as it is)
   bind_password: ""                   # inline password, or use bind_password_file (set only one)
   bind_password_file: ad.secret       # relative paths resolve against the config file's directory
-  users:
-    base: OU=People,DC=example,DC=edu
-    filter: (&(objectClass=user)(objectCategory=person))
-    # only_group_members: true        # user entries only for members of the synced groups (found by DN); the users base is not read
-  groups:
-    base: OU=Groups,DC=example,DC=edu
-    filter: (objectClass=group)
-  # upg:                              # optional second group set: user private groups, see "User private groups"
-  #   from: ad                        # ad: AD groups under base that match filter; users: one group per synced user
-  #   base: OU=UPG,DC=example,DC=edu  # from: ad only
-  #   filter: (&(objectClass=group)(cn=u-*))   # from: ad only
-  #   gid_number: gidNumber           # from: users only: the mapped user attribute that gives the group's gidNumber
+  users_base:                         # a list of DNs, one "- DN" line each (one DN alone also works); optional unless sync_non_members is true
+    - OU=People,DC=example,DC=edu
+  users_filter: (&(objectClass=user)(objectCategory=person))   # one filter for all users_base entries, also used for members found by DN
+  groups_base:                        # each base is searched; an entry found under two bases counts once
+    - OU=Groups,DC=example,DC=edu
+  groups_filter: (objectClass=group)
+  sync_non_members: false             # false: user entries only for members of the synced groups (found by DN; users_base is not read); true: every user in users_base
   page_size: 500
 
 target:
@@ -37,7 +32,7 @@ target:
   users_base: ou=people,dc=local      # users_base and groups_base are created (ou= only) if missing
   groups_base: ou=group,dc=local
   state_base: ou=dolly,dc=local       # Dolly's ownership records and run lock, see "Ownership records"
-  # upg_base: ou=upg,dc=local         # with source.upg: where the user private groups go (created if missing, ou= only)
+  # upg_base: ou=upg,dc=local         # with upg.from: where the user private groups go (created if missing, ou= only)
   empty_group_member: cn=empty,dc=local   # placeholder for groupOfNames groups that would otherwise be empty; unused with memberUid only
 
 # mapping and sync: leave a section (or mapping.users / mapping.groups) out to
@@ -57,9 +52,6 @@ mapping:
       homeDirectory: '{{ or .unixHomeDirectory (printf "/home/%s" .sAMAccountName) }}'
       loginShell: '{{ or .loginShell "/bin/bash" }}'
       gecos: gecos
-    # gid_from_upg:                   # take gidNumber from the user's private group in AD, see "gidNumber from the user private group"
-    #   group_name: 'u-{{ .uid }}'    # Go template; matched case-insensitively against AD group names
-    #   when: missing                 # missing: only if the AD user has no valid gidNumber; always: the group wins whenever it exists
   groups:
     rdn: cn
     object_classes: [groupOfNames, posixGroup]   # RFC 2307 servers (structural posixGroup): [posixGroup] only
@@ -71,6 +63,16 @@ mapping:
       - attribute: member             # full DN of the target user
       - attribute: memberUid          # bare uid; RFC 2307 servers: list only this one
     flatten_nested: true
+
+# upg:                                # optional: user private groups, see "User private groups"
+#   group_name: 'u-{{ .uid }}'        # take gidNumber from the AD group of this name (Go template), see "gidNumber from the user private group"
+#   when: missing                     # missing: only if the AD user has no valid gidNumber; always: the group wins whenever it exists
+#   # rare: a separate group set, replicated to target.upg_base. Without from, group_name matches the groups under groups_base.
+#   from: ad                          # ad: AD groups under base that match filter; users: one group per synced user
+#   base:                             # from: ad only
+#     - OU=UPG,DC=example,DC=edu
+#   filter: (&(objectClass=group)(cn=u-*))   # from: ad only
+#   gid_number: gidNumber             # from: users only: the mapped user attribute that gives the group's gidNumber
 
 sync:
   prune_users: false                  # delete Dolly-owned users that are gone from AD (groups are never deleted)

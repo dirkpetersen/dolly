@@ -130,7 +130,7 @@ type Counts struct {
 	RecordsAdded, RecordsUpdated, RecordsDeleted           int
 	UnresolvedMembers, SkippedMembers, IgnoredEntries      int
 	FilteredMembers                                        int // members in AD that match neither search filter
-	GIDFromUPG                                             int // users whose gidNumber comes from their UPG group (gid_from_upg)
+	GIDFromUPG                                             int // users whose gidNumber comes from their UPG group (upg.group_name)
 	ADUsers, ADGroups, TargetUsers, TargetGroups, Followed int
 }
 
@@ -143,9 +143,9 @@ type Guard struct {
 	OwnedUsers         int  // user records before the run
 	ADUsers, ADGroups  int  // in-scope objects AD returned
 	ADUPGs             int  // groups the UPG search returned
-	UPGFromAD          bool // source.upg.from is ad (ADUPGs is meaningful)
+	UPGFromAD          bool // upg.from is ad (ADUPGs is meaningful)
 	UsersRead          bool // the AD users base was read (ADUsers is meaningful)
-	OnlyGroupMembers   bool // only_group_members: ADUsers counts the users found through the groups
+	MembersOnly        bool // sync_non_members false: ADUsers counts the users found through the groups
 	MaxDeleteMin       int
 	MaxDeletePercent   float64
 	Tripped            bool
@@ -163,7 +163,7 @@ type Plan struct {
 	Verbose bool
 	Users   bool   // users were planned
 	Groups  bool   // groups were planned
-	UPG     string // source.upg.from, "" without a UPG set
+	UPG     string // upg.from, "" without a UPG set
 	// OnlyGroups is the number of groups --only-groups selected (0 without it).
 	OnlyGroups int
 	Ops        []Op

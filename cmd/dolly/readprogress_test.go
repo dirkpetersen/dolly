@@ -24,20 +24,21 @@ func readWorld(t *testing.T, slow map[string]time.Duration) *config.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Source.SyncNonMembers = true // read the users base
 	now := time.Now()
 	ad, tgt := ldapfake.New(), ldapfake.New()
 	guid := func(i int) string { return fmt.Sprintf("%016d", i) }
-	for _, dn := range []string{cfg.Source.Users.Base, cfg.Source.Groups.Base} {
+	for _, dn := range []string{cfg.Source.UsersBase[0], cfg.Source.GroupsBase[0]} {
 		ad.Put(dn, map[string][]string{"objectClass": {"organizationalUnit"}}, now)
 	}
 	for i := 1; i <= 3; i++ {
-		ad.Put(fmt.Sprintf("CN=u%d,%s", i, cfg.Source.Users.Base), map[string][]string{"objectClass": {"user"}, "objectCategory": {"person"},
+		ad.Put(fmt.Sprintf("CN=u%d,%s", i, cfg.Source.UsersBase[0]), map[string][]string{"objectClass": {"user"}, "objectCategory": {"person"},
 			"objectGUID": {guid(i)}, "sAMAccountName": {fmt.Sprintf("u%d", i)}}, now)
 	}
 	ad.Put("CN=x,OU=Elsewhere,DC=example,DC=edu", map[string][]string{"objectClass": {"user"}, "objectCategory": {"person"},
 		"objectGUID": {guid(9)}, "sAMAccountName": {"x"}}, now)
 	for i := 1; i <= 2; i++ {
-		ad.Put(fmt.Sprintf("CN=g%d,%s", i, cfg.Source.Groups.Base), map[string][]string{"objectClass": {"group"},
+		ad.Put(fmt.Sprintf("CN=g%d,%s", i, cfg.Source.GroupsBase[0]), map[string][]string{"objectClass": {"group"},
 			"objectGUID": {guid(10 + i)}, "name": {fmt.Sprintf("g%d", i)}, "gidNumber": {"100"}, "member": {"CN=x,OU=Elsewhere,DC=example,DC=edu"}}, now)
 	}
 	for _, dn := range []string{cfg.Target.GroupsBase, cfg.Target.UsersBase, "uid=x," + cfg.Target.UsersBase} {
@@ -78,7 +79,7 @@ func TestReadProgress(t *testing.T) {
 	}
 
 	// Slow groups search: the users are counted, the groups not yet.
-	cfg = readWorld(t, map[string]time.Duration{cfg.Source.Groups.Base: 70 * time.Millisecond, cfg.Target.StateBase: 70 * time.Millisecond})
+	cfg = readWorld(t, map[string]time.Duration{cfg.Source.GroupsBase[0]: 70 * time.Millisecond, cfg.Target.StateBase: 70 * time.Millisecond})
 	log.Reset()
 	if _, err := readLive(context.Background(), cfg, planner.Options{Users: true, Groups: true}, &log, &prog); err != nil {
 		t.Fatal(err)

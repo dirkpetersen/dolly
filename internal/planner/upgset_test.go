@@ -9,7 +9,7 @@ import (
 	"github.com/dirkpetersen/dolly/internal/model"
 )
 
-// The UPG set (source.upg, target.upg_base): a second group set with its
+// The UPG set (upg.from, target.upg_base): a second group set with its
 // own target base and record container (ou=upg,<state_base>).
 const (
 	adUPGs = "OU=UPG,DC=example,DC=edu"
@@ -21,9 +21,9 @@ func pdn(cn string) string { return "cn=" + cn + "," + upgOU }
 // upgCfg configures a UPG set made from AD groups or from the users.
 func upgCfg(from string) func(*config.Config) {
 	return func(c *config.Config) {
-		c.Source.UPG = &config.UPGSource{From: from}
+		c.UPG.From = from
 		if from == config.UPGFromAD {
-			c.Source.UPG.Base, c.Source.UPG.Filter = adUPGs, "(objectClass=group)"
+			c.UPG.Base, c.UPG.Filter = config.StringList{adUPGs}, "(objectClass=group)"
 		}
 		c.Target.UPGBase = upgOU
 	}
@@ -132,10 +132,10 @@ func TestRuleUPGFromAD(t *testing.T) {
 			t.Errorf("each set has its own names: %v", opStrs(p))
 		}
 	})
-	t.Run("gid_from_upg looks in the UPG set", func(t *testing.T) {
+	t.Run("upg.group_name looks in the UPG set", func(t *testing.T) {
 		c := cfg(t, upgCfg(config.UPGFromAD), func(c *config.Config) {
 			c.Mapping.Users.Required = []string{"uid", "uidNumber"}
-			c.Mapping.Users.GIDFromUPG = &config.GIDFromUPG{GroupName: "u-{{ .uid }}", When: config.GIDWhenMissing}
+			c.UPG.GroupName, c.UPG.When = "u-{{ .uid }}", config.GIDWhenMissing
 		})
 		u := mkUser(1, "jdoe")
 		delete(u.Attrs, "gidNumber")
@@ -216,7 +216,7 @@ func TestRuleUPGFromUsers(t *testing.T) {
 			"modify-entry " + udn("jdoe") + " replace gidNumber=200",
 			"modify-entry " + pdn("jdoe") + " replace gidNumber=200",
 		}},
-		{"gid_number names another attribute", cfg(t, upgCfg(config.UPGFromUsers), func(c *config.Config) { c.Source.UPG.GIDNumber = "uidNumber" }),
+		{"gid_number names another attribute", cfg(t, upgCfg(config.UPGFromUsers), func(c *config.Config) { c.UPG.GIDNumber = "uidNumber" }),
 			[]*model.ADObject{jdoe}, have, Options{Users: true}, []string{
 				"modify-entry " + pdn("jdoe") + " replace gidNumber=1001",
 			}},
@@ -272,7 +272,7 @@ func TestRuleUPGFromUsersRename(t *testing.T) {
 	}
 }
 
-// Without source.upg, UPG records are left alone, with one warning; and a
+// Without upg.from, UPG records are left alone, with one warning; and a
 // --groups run with from: users makes no UPGs, so it lists no UPG warnings.
 func TestUPGRecordsWithoutUPGSet(t *testing.T) {
 	jdoe := mkUser(1, "jdoe")
@@ -285,7 +285,7 @@ func TestUPGRecordsWithoutUPGSet(t *testing.T) {
 			t.Errorf("UPG op without a UPG set: %s", s)
 		}
 	}
-	wantWarning(t, p, WarnInvalid, "2 user private group records exist under ou=upg but source.upg is not set; they are left alone")
+	wantWarning(t, p, WarnInvalid, "2 user private group records exist under ou=upg but upg.from is not set; they are left alone")
 
 	u := mkUser(2, "bob")
 	u.Attrs["employeeNumber"] = []string{"x"}
@@ -307,7 +307,7 @@ func buildGroupsOnlyUPG(t *testing.T, u *model.ADObject) *Plan {
 func empNumCfg(t *testing.T) *config.Config {
 	return cfg(t, upgCfg(config.UPGFromUsers), func(c *config.Config) {
 		c.Mapping.Users.Attributes["employeeNumber"] = "employeeNumber"
-		c.Source.UPG.GIDNumber = "employeeNumber"
+		c.UPG.GIDNumber = "employeeNumber"
 	})
 }
 
@@ -341,7 +341,7 @@ func TestUPGFromUsersDuplicateGID(t *testing.T) {
 func TestRuleUPGFromUsersBadGID(t *testing.T) {
 	c := cfg(t, upgCfg(config.UPGFromUsers), func(c *config.Config) {
 		c.Mapping.Users.Attributes["employeeNumber"] = "employeeNumber"
-		c.Source.UPG.GIDNumber = "employeeNumber"
+		c.UPG.GIDNumber = "employeeNumber"
 	})
 	u := mkUser(1, "jdoe")
 	u.Attrs["employeeNumber"] = []string{"12345678901"}
@@ -407,14 +407,14 @@ func TestPrintUPGSet(t *testing.T) {
 	var b strings.Builder
 	p.Verbose = true
 	p.Print(&b)
-	for _, want := range []string{"AD: 1 user private groups (source.upg)", "0 user private group entries", "\nUser private groups (1)\n", "  upgs:        +1 ~0 >0"} {
+	for _, want := range []string{"AD: 1 user private groups (upg.from: ad)", "0 user private group entries", "\nUser private groups (1)\n", "  upgs:        +1 ~0 >0"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in\n%s", want, b.String())
 		}
 	}
 }
 
-// Config: source.upg and target.upg_base come together; upg_base is a base
+// Config: upg.from and target.upg_base come together; upg_base is a base
 // of its own.
 func TestUPGConfig(t *testing.T) {
 	for _, tc := range []struct {
@@ -424,13 +424,13 @@ func TestUPGConfig(t *testing.T) {
 	}{
 		{"from ad", upgCfg(config.UPGFromAD), ""},
 		{"from users", upgCfg(config.UPGFromUsers), ""},
-		{"upg_base alone", func(c *config.Config) { c.Target.UPGBase = upgOU }, "source.upg is missing"},
-		{"source.upg alone", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Target.UPGBase = "" }, "target.upg_base"},
-		{"bad from", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Source.UPG.From = "ldap" }, "source.upg.from"},
-		{"ad needs a filter", func(c *config.Config) { upgCfg(config.UPGFromAD)(c); c.Source.UPG.Filter = "" }, "source.upg.filter"},
-		{"users takes no base", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Source.UPG.Base = adUPGs }, "not used with from: users"},
-		{"gid_number not mapped", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Source.UPG.GIDNumber = "foo" }, "source.upg.gid_number"},
-		{"gid_number with ad", func(c *config.Config) { upgCfg(config.UPGFromAD)(c); c.Source.UPG.GIDNumber = "uidNumber" }, "only used with from: users"},
+		{"upg_base alone", func(c *config.Config) { c.Target.UPGBase = upgOU }, "upg.from is missing"},
+		{"upg.from alone", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Target.UPGBase = "" }, "target.upg_base"},
+		{"bad from", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.UPG.From = "ldap" }, "upg.from"},
+		{"ad needs a filter", func(c *config.Config) { upgCfg(config.UPGFromAD)(c); c.UPG.Filter = "" }, "upg.filter"},
+		{"users takes no base", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.UPG.Base = config.StringList{adUPGs} }, "not used with from: users"},
+		{"gid_number not mapped", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.UPG.GIDNumber = "foo" }, "upg.gid_number"},
+		{"gid_number with ad", func(c *config.Config) { upgCfg(config.UPGFromAD)(c); c.UPG.GIDNumber = "uidNumber" }, "only used with from: users"},
 		{"same as groups_base", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Target.UPGBase = groupsOU }, "upg_base and target.groups_base must differ"},
 		{"inside users_base", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Target.UPGBase = "ou=upg," + people }, "must not be inside each other"},
 		{"inside state_base", func(c *config.Config) { upgCfg(config.UPGFromUsers)(c); c.Target.UPGBase = "ou=x," + state }, "must not be inside target.state_base"},

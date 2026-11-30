@@ -11,7 +11,7 @@ ou=dolly,dc=local
 │   └── cn=<objectGUID>   objectClass: organizationalRole
 │                         seeAlso: cn=hpc-users,ou=group,dc=local
 │                         roleOccupant: uid=jdoe,ou=people,dc=local   (one per member Dolly added, always a DN)
-├── ou=upg                                                               (only with source.upg)
+├── ou=upg                                                               (only with upg.from)
 │   └── cn=<objectGUID>   like ou=groups, for the groups in upg_base
 ├── cn=lock                                                              (only while a run is active)
 └── cn=status             last successful run, current failure, notification state
@@ -107,7 +107,7 @@ A `uidNumber` or `gidNumber` Dolly would write must be an integer from 0 to 4294
 
 ## Out-of-scope members
 
-A group member outside the configured `users.base` / `groups.base` search bases is still followed if it matches `source.users.filter` or `source.groups.filter` and has the required attributes:
+A group member outside the configured `source.users_base` / `source.groups_base` search bases is still followed if it matches `source.users_filter` or `source.groups_filter` and has the required attributes:
 
 - an out-of-scope **user** becomes a normal Dolly-managed user (a member, and, with every required attribute, a user entry),
 - an out-of-scope **child group** is flattened into its parent but is not itself created on the target.

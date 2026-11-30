@@ -25,7 +25,7 @@ func (p *planner) planGroups() {
 	// members and its record; the entry and its local members stay. UPGs
 	// made from users are the users phase's (planUserUPGs): a --groups run
 	// never treats them as gone.
-	// Without a UPG set, UPG records are left alone: removing source.upg
+	// Without a UPG set, UPG records are left alone: removing upg.from
 	// must not delete them all in one run.
 	from, orphans := p.cfg.UPGFrom(), 0
 	for _, guid := range model.SortedKeys(p.groupRecs) {
@@ -41,11 +41,11 @@ func (p *planner) planGroups() {
 	}
 	if orphans > 0 {
 		p.warn(WarnInvalid, model.RecordsBase(p.cfg.Target.StateBase, model.UPGRecord),
-			fmt.Sprintf("%d user private group records exist under ou=upg but source.upg is not set; they are left alone", orphans))
+			fmt.Sprintf("%d user private group records exist under ou=upg but upg.from is not set; they are left alone", orphans))
 	}
 }
 
-// planUserUPGs syncs the UPGs made from users (source.upg.from: users), in
+// planUserUPGs syncs the UPGs made from users (upg.from: users), in
 // runs that sync users: each managed user's group, and the groups of users
 // no longer managed, which lose their owned member (the group stays). Their
 // record stays while the user's own record does, so a user that comes back

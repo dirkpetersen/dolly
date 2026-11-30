@@ -284,7 +284,8 @@ func TestHiddenBase(t *testing.T) {
 // (the reader puts upg_base entries and ou=upg records back in the snapshot).
 func TestUPGSetEndToEnd(t *testing.T) {
 	cfg := templateConfig(t)
-	cfg.Source.UPG = &config.UPGSource{From: config.UPGFromUsers}
+	cfg.UPG.From = config.UPGFromUsers
+	cfg.Source.SyncNonMembers = true // the user is in no group
 	cfg.Target.UPGBase = "ou=private,dc=local"
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)

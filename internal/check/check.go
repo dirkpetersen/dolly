@@ -235,38 +235,49 @@ func checkAD(ctx context.Context, p *printer, cfg *config.Config, o Options) {
 	defer conn.Close()
 	type search struct {
 		name   string
-		search config.Search
+		base   string
+		filter string
 		users  bool
 	}
-	searches := []search{{"users base", cfg.Source.Users, true}, {"groups base", cfg.Source.Groups, false}}
-	if u := cfg.Source.UPG; cfg.UPGFrom() == config.UPGFromAD {
-		searches = append(searches, search{"user private groups base (source.upg)", config.Search{Base: u.Base, Filter: u.Filter}, false})
+	var searches []search
+	add := func(name string, bases []string, filter string, users bool) {
+		for _, b := range bases {
+			searches = append(searches, search{name, b, filter, users})
+		}
+	}
+	add("users base", cfg.Source.UsersBase, cfg.Source.UsersFilter, true)
+	add("groups base", cfg.Source.GroupsBase, cfg.Source.GroupsFilter, false)
+	if cfg.UPGFrom() == config.UPGFromAD {
+		add("user private groups base (upg.base)", cfg.UPG.Base, cfg.UPG.Filter, false)
+	}
+	if len(cfg.Source.UsersBase) == 0 {
+		p.ok("users base: none set (source.users_base); users are found as members of the synced groups")
 	}
 	for _, s := range searches {
-		req := ldap.NewSearchRequest(s.search.Base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, s.search.Filter, []string{"objectGUID"},
+		req := ldap.NewSearchRequest(s.base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, s.filter, []string{"objectGUID"},
 			[]ldap.Control{ldap.NewControlPaging(1)})
 		res, err := conn.Search(req)
 		if err != nil && ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) && res != nil && len(res.Entries) > 0 {
 			err = nil // one entry is all this check asks for
 		}
 		// A groups-only run never searches the AD users base, nor does a sync
-		// with only_group_members: they fetch members by DN.
-		soft := s.users && (o.GroupsOnly || cfg.Source.Users.OnlyGroupMembers)
+		// without sync_non_members: they fetch members by DN.
+		soft := s.users && (o.GroupsOnly || !cfg.Source.SyncNonMembers)
 		why := "groups-only runs don't search it"
 		if !o.GroupsOnly {
-			why = "syncs with only_group_members don't search it"
+			why = "syncs without sync_non_members don't search it"
 		}
 		switch {
 		case err != nil && soft:
-			p.warn("%s %s: paged search failed: %v (%s)", s.name, s.search.Base, err, why)
+			p.warn("%s %s: paged search failed: %v (%s)", s.name, s.base, err, why)
 		case err != nil:
-			p.fail("%s %s: paged search failed: %v", s.name, s.search.Base, err)
+			p.fail("%s %s: paged search failed: %v", s.name, s.base, err)
 		case len(res.Entries) == 0 && soft:
-			p.warn("%s %s: no entries match %s (%s)", s.name, s.search.Base, s.search.Filter, why)
+			p.warn("%s %s: no entries match %s (%s)", s.name, s.base, s.filter, why)
 		case len(res.Entries) == 0:
-			p.fail("%s %s: no entries match %s; the guard stops every sync when AD returns none", s.name, s.search.Base, s.search.Filter)
+			p.fail("%s %s: no entries match %s; the guard stops every sync when AD returns none", s.name, s.base, s.filter)
 		default:
-			p.ok("%s %s: paged search with %s returns entries (answered by %s)", s.name, s.search.Base, s.search.Filter, answered)
+			p.ok("%s %s: paged search with %s returns entries (answered by %s)", s.name, s.base, s.filter, answered)
 		}
 	}
 }

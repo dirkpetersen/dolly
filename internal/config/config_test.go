@@ -84,8 +84,11 @@ func TestValidationErrors(t *testing.T) {
 		{"not an attribute", []string{"gecos: gecos", "gecos: two words"}, "neither an AD attribute name nor a Go template"},
 		{"required is absolute", []string{"required: [sAMAccountName, uidNumber, gidNumber]", "required: [sAMAccountName, uidNumber]"}, "mapping.users.required: must include gidNumber"},
 		{"unknown key", []string{"page_size: 500", "page_size: 500\n  pagesize: 1"}, "field pagesize not found"},
-		{"only_group_members on groups", []string{"filter: (objectClass=group)", "filter: (objectClass=group)\n    only_group_members: true"}, "source.groups.only_group_members: only valid under source.users"},
-		{"bad filter", []string{"filter: (objectClass=group)", "filter: (objectClass=group"}, "source.groups.filter"},
+		{"bad filter", []string{"groups_filter: (objectClass=group)", "groups_filter: (objectClass=group"}, "source.groups_filter"},
+		{"no groups_base", []string{"groups_base:  ", "groups_base: []", "    - OU=Groups,DC=example,DC=edu\n", ""}, "source.groups_base: at least one DN is required"},
+		{"bad source base", []string{"    - OU=Groups,DC=example,DC=edu\n", "    - Groups\n"}, "source.groups_base[0]: invalid DN"},
+		{"flow list split at commas", []string{"groups_base:  ", "groups_base: [OU=Groups,DC=example,DC=edu]", "    - OU=Groups,DC=example,DC=edu\n", ""}, "looks like part of a DN split at its commas"},
+		{"sync_non_members needs users_base", []string{"users_base:  ", "users_base: []", "    - OU=People,DC=example,DC=edu\n", "", "sync_non_members: false", "sync_non_members: true"}, "source.users_base: required with source.sync_non_members: true"},
 		{"same bases", []string{"groups_base: ou=group,dc=local", "groups_base: OU=People,dc=local"}, "target.users_base and target.groups_base must differ"},
 		{"state_base is groups_base", []string{"state_base: ou=dolly,dc=local", "state_base: OU=Group,dc=local"}, "target.state_base and target.groups_base must differ"},
 		{"state_base is users_base", []string{"state_base: ou=dolly,dc=local", "state_base: ou=people,DC=local"}, "target.state_base and target.users_base must differ"},
@@ -105,7 +108,7 @@ func TestValidationErrors(t *testing.T) {
 		{"TLS settings on a plaintext target", []string{"  start_tls: true\n  ca_file: ldap-ca.pem", "  start_tls: false\n  ca_file: ldap-ca.pem"}, "target.url is plaintext ldap:// with start_tls: false"},
 		{"bad pin", []string{"ca_file: ad-ca.pem ", `tls_fingerprint: [sha256:AB:CD] `}, "source.tls_fingerprint[0]:"},
 		{"bare name without DC", []string{"CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu", "svc-dolly",
-			"base: OU=People,DC=example,DC=edu", "base: OU=People,O=example", "base: OU=Groups,DC=example,DC=edu", "base: OU=Groups,O=example"}, `"svc-dolly" is a bare account name`},
+			"- OU=People,DC=example,DC=edu", "- OU=People,O=example", "- OU=Groups,DC=example,DC=edu", "- OU=Groups,O=example"}, `"svc-dolly" is a bare account name`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse(edit(t, tc.edits...), "/x/dolly.yaml")
@@ -315,7 +318,7 @@ func TestPinsAndBareBindName(t *testing.T) {
 	c, err := Parse(edit(t,
 		"ca_file: ad-ca.pem ", "tls_fingerprint: ["+pin+", "+strings.Repeat("CD", 32)+"] ",
 		"CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu", "svc-dolly",
-		"base: OU=People,DC=example,DC=edu", "base: OU=People,DC=ad,DC=example,DC=edu"), "/x/dolly.yaml")
+		"- OU=People,DC=example,DC=edu", "- OU=People,DC=ad,DC=example,DC=edu"), "/x/dolly.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +334,7 @@ func TestPinsAndBareBindName(t *testing.T) {
 		t.Errorf("down-level name: %q %v", c.Source.BindDN, err)
 	}
 	// No DC= in the users base: the groups base gives the domain.
-	c, err = Parse(edit(t, "CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu", "svc", "base: OU=People,DC=example,DC=edu", "base: OU=People,O=x"), "/x/dolly.yaml")
+	c, err = Parse(edit(t, "CN=svc-dolly,OU=Service Accounts,DC=example,DC=edu", "svc", "- OU=People,DC=example,DC=edu", "- OU=People,O=x"), "/x/dolly.yaml")
 	if err != nil || c.Source.BindDN != "svc@example.edu" {
 		t.Errorf("fallback: %v %v", c, err)
 	}
@@ -379,14 +382,68 @@ func TestDefaultMappingAndSync(t *testing.T) {
 	}
 }
 
-// source.users.only_group_members is a plain bool, off by default.
-func TestOnlyGroupMembersKey(t *testing.T) {
-	c, err := Parse(edit(t, "# only_group_members: true  ", "only_group_members: true    "), "/x/dolly.yaml")
-	if err != nil || !c.Source.Users.OnlyGroupMembers {
-		t.Fatalf("on: %v %+v", err, c)
+// Source bases are lists; a single string is a one-element list, and an
+// empty users_base is fine while sync_non_members is false.
+func TestSourceBaseLists(t *testing.T) {
+	c, err := Parse(dolly.ConfigTemplate, "/x/dolly.yaml")
+	if err != nil || c.Source.SyncNonMembers || len(c.Source.UsersBase) != 1 || len(c.Source.GroupsBase) != 1 {
+		t.Fatalf("template: %v %+v", err, c.Source)
 	}
-	c, err = Parse(dolly.ConfigTemplate, "/x/dolly.yaml")
-	if err != nil || c.Source.Users.OnlyGroupMembers {
-		t.Fatalf("default: %v", err)
+	c, err = Parse(edit(t, "groups_base:  ", "groups_base: OU=Groups,DC=example,DC=edu", "    - OU=Groups,DC=example,DC=edu\n", ""), "/x/dolly.yaml")
+	if err != nil || len(c.Source.GroupsBase) != 1 || c.Source.GroupsBase[0] != "OU=Groups,DC=example,DC=edu" {
+		t.Fatalf("single string: %v %+v", err, c.Source.GroupsBase)
+	}
+	c, err = Parse(edit(t, "    - OU=Groups,DC=example,DC=edu\n", "    - OU=Groups,DC=example,DC=edu\n    - 'OU=UPG,DC=example,DC=edu'\n"), "/x/dolly.yaml")
+	if err != nil || len(c.Source.GroupsBase) != 2 {
+		t.Fatalf("two bases: %v %+v", err, c.Source.GroupsBase)
+	}
+	c, err = Parse(edit(t, "users_base:  ", "users_base: []", "    - OU=People,DC=example,DC=edu\n", ""), "/x/dolly.yaml")
+	if err != nil || len(c.Source.UsersBase) != 0 {
+		t.Fatalf("no users_base: %v", err)
+	}
+}
+
+// Removed keys name their replacement.
+func TestRemovedSourceKeys(t *testing.T) {
+	for _, tc := range []struct{ old, new, want string }{
+		{"  users_base:  ", "  users:\n    base: OU=People,DC=example,DC=edu\n    only_group_members: true\n  users_base:  ", "source.users was replaced: write source.users_base"},
+		{"  groups_base:  ", "  groups:\n    base: OU=Groups,DC=example,DC=edu\n  groups_base:  ", "source.groups was replaced: write source.groups_base"},
+		{"  page_size: 500", "  upg:\n    from: users\n  page_size: 500", "source.upg was moved"},
+		{"    rdn: uid\n", "    rdn: uid\n    gid_from_upg:\n      group_name: 'u-{{ .uid }}'\n", "mapping.users.gid_from_upg was moved: write group_name and when in the top-level upg: section"},
+	} {
+		_, err := Parse(edit(t, tc.old, tc.new), "/x/dolly.yaml")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v", tc.want, err)
+		}
+	}
+}
+
+// The upg section: group_name with when (default missing), and the
+// separate set with from.
+func TestUPGSection(t *testing.T) {
+	upg := func(body string) ([]byte, string) {
+		return append(append([]byte(nil), dolly.ConfigTemplate...), []byte("\nupg:\n"+body)...), "/x/dolly.yaml"
+	}
+	c, err := Parse(upg("  group_name: 'u-{{ .uid }}'\n"))
+	if err != nil || !c.GIDFromUPG() || c.UPG.When != GIDWhenMissing || c.UPGFrom() != "" {
+		t.Fatalf("group_name: %v %+v", err, c.UPG)
+	}
+	for _, tc := range []struct{ body, want string }{
+		{"  group_name: upg\n", "upg.group_name: must be a Go template"},
+		{"  group_name: 'u-{{ .uid }}'\n  when: sometimes\n", "upg.when: must be missing or always"},
+		{"  when: always\n", "upg.when: set, but upg.group_name is missing"},
+		{"  from: ad\n", "target.upg_base: required"},
+		{"  base: [OU=UPG,DC=x]\n", "only used with upg.from"},
+		{"  from: ldap\n", "upg.from: must be ad or users"},
+	} {
+		if _, err := Parse(upg(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: err = %v", tc.body, err)
+		}
+	}
+	// With group_name, users.required may leave out gidNumber's source.
+	data, path := upg("  group_name: 'u-{{ .uid }}'\n")
+	data = []byte(strings.Replace(string(data), "required: [sAMAccountName, uidNumber, gidNumber]", "required: [sAMAccountName, uidNumber]", 1))
+	if _, err := Parse(data, path); err != nil {
+		t.Errorf("group_name without gidNumber required: %v", err)
 	}
 }

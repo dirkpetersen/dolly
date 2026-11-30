@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,7 +108,7 @@ func (w *wizardWorld) newAnswers() []string {
 	return []string{
 		w.adURL, "", // 1: Enter trusts
 		"svc-dolly@example.edu", adPw, // 2
-		"OU=People,DC=example,DC=edu", "OU=Groups,DC=example,DC=edu", // 3
+		"OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "", // 3
 		w.tgtURL, "", // 4
 		"cn=admin,dc=local", tgtPw, // 5
 		"", "", "", // 6: the defaults under dc=local
@@ -157,6 +158,7 @@ func TestConfigWizardNew(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Join(cfg.Source.URLs, ",") != w.adURL || strings.Join(cfg.Source.TLSFingerprint, ",") != w.adFP || cfg.Source.CAFile != "" ||
+		strings.Join(cfg.Source.GroupsBase, ";") != "OU=Groups,DC=example,DC=edu" || strings.Join(cfg.Source.UsersBase, ";") != "OU=People,DC=example,DC=edu" || cfg.Source.SyncNonMembers ||
 		cfg.Target.URL != w.tgtURL || cfg.Target.StartTLS || strings.Join(cfg.Target.TLSFingerprint, ",") != w.tgtFP || cfg.Target.CAFile != "" ||
 		cfg.Target.UsersBase != "ou=people,dc=local" || cfg.Target.StateBase != "ou=dolly,dc=local" ||
 		cfg.Mapping.Users.Attributes["uid"] != "sAMAccountName" || cfg.Mapping.Users.Attributes["cn"] != "sAMAccountName" || cfg.Mapping.Users.Required[0] != "sAMAccountName" ||
@@ -187,7 +189,7 @@ func TestConfigWizardNew(t *testing.T) {
 	code, out, errs = runWizard(t, path,
 		"", "n", "y", // URLs kept, not re-trusted, keep the existing pins
 		"", "", // bind name and password kept
-		"", "",
+		"", "", "", "", "",
 		"", "n", "y",
 		"", "",
 		"", "", "",
@@ -272,7 +274,7 @@ func TestConfigWizardWritesNothing(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=People,DC=example,DC=edu", "OU=Groups,DC=example,DC=edu",
+	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
 		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
 	code, _, errs := runWizard(t, path, edit...)
 	if code != 1 || !strings.Contains(errs, "the original files were restored") {
@@ -305,7 +307,7 @@ func TestConfigWizardSymlinkAndDCs(t *testing.T) {
 	if err := os.Symlink(realPath, link); err != nil {
 		t.Skip(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=People,DC=example,DC=edu", "OU=Groups,DC=example,DC=edu",
+	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
 		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "", "", "", "y"}
 	code, out, errs := runWizard(t, link, edit...)
 	if !written(code, errs) {
@@ -335,7 +337,7 @@ func TestConfigWizardSymlinkAndDCs(t *testing.T) {
 	code, out, errs = runWizard(t, link,
 		w.adURL+", "+dead, "n", "", "y", // other URLs: no keep offer
 		"", "wrong", "", adPw,
-		"", "",
+		"", "", "", "", "",
 		"", "y", "", "",
 		"", "", "",
 		"", "", "", // schema, placeholder, uid
@@ -370,13 +372,13 @@ func TestConfigWizardAbortAndTemplateUID(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=People,DC=example,DC=edu", "OU=Groups,DC=example,DC=edu",
+	edit := []string{w.adURL, "y", "svc-dolly@example.edu", adPw, "OU=Groups,DC=example,DC=edu", "", "OU=People,DC=example,DC=edu", "", "",
 		w.tgtURL, "y", "cn=admin,dc=local", tgtPw, "ou=people,dc=local", "ou=group,dc=local", "ou=dolly,dc=local", "rfc2307", "", "uid", "y"}
 	code, out, errs := runWizard(t, path, edit...)
 	if !written(code, errs) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
 	}
-	if !strings.Contains(out, "the uid comes from a template now") || !strings.Contains(out, "custom attributes and gid_from_upg are lost") {
+	if !strings.Contains(out, "the uid comes from a template now") || !strings.Contains(out, "custom attributes are lost") {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -471,5 +473,26 @@ func TestConfigWizardDetectsSchema(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// Without a users base the wizard asks neither for sync_non_members nor
+// for the users filter, and writes an empty users_base.
+func TestConfigWizardNoUsersBase(t *testing.T) {
+	w := newWizardWorld(t)
+	path := filepath.Join(t.TempDir(), "dolly.yaml")
+	a := w.newAnswers()
+	i := slices.Index(a, "OU=People,DC=example,DC=edu")
+	a = append(append(a[:i:i], "-"), a[i+3:]...)
+	code, out, errs := runWizard(t, path, a...)
+	if !written(code, errs) {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
+	}
+	if strings.Contains(out, "Users filter") || strings.Contains(out, "sync_non_members: true)?") {
+		t.Errorf("asked about users:\n%s", out)
+	}
+	cfg, err := config.Load(path)
+	if err != nil || len(cfg.Source.UsersBase) != 0 || cfg.Source.SyncNonMembers || cfg.Source.UsersFilter == "" {
+		t.Errorf("config: %v %+v", err, cfg)
 	}
 }

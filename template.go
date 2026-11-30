@@ -9,3 +9,9 @@ import _ "embed"
 //
 //go:embed dolly.yaml.template
 var ConfigTemplate []byte
+
+// Skill is the Claude Code skill for Dolly, which `dolly skill` installs.
+// The file is named explicitly: a directory pattern would skip the dot dir.
+//
+//go:embed .claude/skills/dolly-ldap/SKILL.md
+var Skill []byte

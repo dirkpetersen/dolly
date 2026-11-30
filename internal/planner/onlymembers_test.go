@@ -9,13 +9,14 @@ import (
 	"github.com/dirkpetersen/dolly/internal/model"
 )
 
-func onlyMembers(c *config.Config) { c.Source.Users.OnlyGroupMembers = true }
+// membersOnly is the default: sync_non_members false.
+func membersOnly(c *config.Config) { c.Source.SyncNonMembers = false }
 
-// Rule (only_group_members): a sync of users reads no users base; only the
-// valid members of the shared groups get user entries, also from outside
-// the users base. A user in the base but in no group, and a user that is
-// only in a UPG, get none. The default still reads the users base.
-func TestRuleOnlyGroupMembers(t *testing.T) {
+// Rule (sync_non_members false, the default): a sync of users reads no
+// users base; only the valid members of the shared groups get user entries,
+// also from outside the users base. A user in the base but in no group, and
+// a user that is only in a UPG, get none. sync_non_members reads the base.
+func TestRuleMembersOnly(t *testing.T) {
 	outside := mkUser(2, "outside")
 	outside.DN, outside.InScope = "CN=outside,"+adOther, false
 	world := func() world {
@@ -42,13 +43,13 @@ func TestRuleOnlyGroupMembers(t *testing.T) {
 		wantRead  bool
 		wantUsers string
 	}{
-		{"default reads the users base", false, true, "inbase lonely outside upgonly"},
+		{"sync_non_members reads the users base", false, true, "inbase lonely outside upgonly"},
 		{"only group members", true, false, "inbase outside"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mods := []func(*config.Config){upgCfg(config.UPGFromAD)}
 			if tc.only {
-				mods = append(mods, onlyMembers)
+				mods = append(mods, membersOnly)
 			}
 			c := cfg(t, mods...)
 			if got := both.ReadADUsers(c); got != tc.wantRead {
@@ -58,8 +59,8 @@ func TestRuleOnlyGroupMembers(t *testing.T) {
 			if got := strings.Join(added(p), " "); got != tc.wantUsers {
 				t.Errorf("user entries = %q, want %q\n%v", got, tc.wantUsers, opStrs(p))
 			}
-			if p.ADUsersRead != tc.wantRead || p.Guard.OnlyGroupMembers != tc.only {
-				t.Errorf("ADUsersRead = %v, OnlyGroupMembers = %v", p.ADUsersRead, p.Guard.OnlyGroupMembers)
+			if p.ADUsersRead != tc.wantRead || p.Guard.MembersOnly != tc.only {
+				t.Errorf("ADUsersRead = %v, MembersOnly = %v", p.ADUsersRead, p.Guard.MembersOnly)
 			}
 			var b bytes.Buffer
 			p.Print(&b)
@@ -69,9 +70,28 @@ func TestRuleOnlyGroupMembers(t *testing.T) {
 			}
 		})
 	}
-	// adopt ignores the setting: it still claims the users of the users base.
-	if !(Options{Adopt: true}).ReadADUsers(cfg(t, onlyMembers)) {
-		t.Error("adopt must read the users base")
+	// adopt follows the setting: it reads the users base only with
+	// sync_non_members, and otherwise claims the users it finds as group members.
+	if (Options{Adopt: true}).ReadADUsers(cfg(t, membersOnly)) {
+		t.Error("adopt without sync_non_members must not read the users base")
+	}
+	if !(Options{Adopt: true}).ReadADUsers(cfg(t, membersOnly, func(c *config.Config) { c.Source.SyncNonMembers = true })) {
+		t.Error("adopt with sync_non_members must read the users base")
+	}
+	noBase := cfg(t, membersOnly, func(c *config.Config) { c.Source.UsersBase = nil })
+	if (Options{Adopt: true}).ReadADUsers(noBase) {
+		t.Error("adopt without users_base must not read one")
+	}
+	p := build(t, noBase, struct {
+		ad     []*model.ADObject
+		upgs   []*model.ADObject
+		target []*model.Entry
+	}{
+		ad:     []*model.ADObject{mkUser(1, "member"), mkUser(2, "lonely"), mkGroup(10, "hpc", "CN=member,"+adPeople)},
+		target: []*model.Entry{tUser(1, "member"), tUser(2, "lonely")},
+	}, Options{Adopt: true})
+	if got := strings.Join(opStrs(p), "\n"); !strings.Contains(got, udn("member")) || strings.Contains(got, udn("lonely")) {
+		t.Errorf("adopt without users_base claims only the members:\n%s", got)
 	}
 	// a groups-only run reads no users base either way.
 	if (Options{Groups: true}).ReadADUsers(cfg(t)) {
@@ -81,8 +101,8 @@ func TestRuleOnlyGroupMembers(t *testing.T) {
 
 // A managed user that is no longer a member loses its owned memberships and
 // starts the prune clock; only the existing prune rules delete the entry.
-func TestRuleOnlyGroupMembersFormerMember(t *testing.T) {
-	c := cfg(t, onlyMembers)
+func TestRuleMembersOnlyFormerMember(t *testing.T) {
+	c := cfg(t, membersOnly)
 	w := world{
 		ad:     []*model.ADObject{mkUser(1, "stay"), mkUser(2, "gone"), mkGroup(10, "hpc", "CN=stay,"+adPeople)},
 		target: []*model.Entry{tUser(1, "stay"), uRec(1, "stay"), tUser(2, "gone"), uRec(2, "gone"), tGroup(10, "hpc", "stay", "gone"), gRec(10, "hpc", "stay", "gone")},
@@ -99,9 +119,9 @@ func TestRuleOnlyGroupMembersFormerMember(t *testing.T) {
 	}
 }
 
-// Guard (only_group_members): the zero-users check counts the users found
+// Guard (sync_non_members false): the zero-users check counts the users found
 // through the groups, not the users base.
-func TestGuardOnlyGroupMembers(t *testing.T) {
+func TestGuardMembersOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		ad      []*model.ADObject
@@ -113,7 +133,7 @@ func TestGuardOnlyGroupMembers(t *testing.T) {
 		{"members exist", []*model.ADObject{mkUser(1, "jdoe"), mkGroup(10, "hpc", "CN=jdoe,"+adPeople)}, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := build(t, cfg(t, onlyMembers), world{ad: tc.ad}, both)
+			p := build(t, cfg(t, membersOnly), world{ad: tc.ad}, both)
 			if p.Guard.Tripped != tc.tripped {
 				t.Fatalf("tripped = %v, want %v (%v)", p.Guard.Tripped, tc.tripped, p.Guard.Reasons)
 			}

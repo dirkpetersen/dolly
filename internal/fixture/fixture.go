@@ -8,7 +8,7 @@
 //	ad:
 //	  users:  [ {guid, dn, attrs: {sAMAccountName: [jdoe], ...}, userAccountControl} ]
 //	  groups: [ {guid, dn, attrs: {name: [...], gidNumber: [...]}, members: [dn, ...]} ]
-//	  upgs:   [ {guid, dn, attrs, members} ]  # the UPG search (source.upg, from: ad)
+//	  upgs:   [ {guid, dn, attrs, members} ]  # the UPG search (upg.from: ad)
 //	  others: [ {guid, dn, kind: user|group|other, attrs, members} ]  # out of scope, found by DN only
 //	  filtered: [ {guid, dn} ]     # in AD, but matching neither search filter
 //	target:

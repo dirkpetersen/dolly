@@ -36,8 +36,11 @@ type Config struct {
 	Source  Source  `yaml:"source"`
 	Target  Target  `yaml:"target"`
 	Mapping Mapping `yaml:"mapping"`
-	Sync    Sync    `yaml:"sync"`
-	Notify  Notify  `yaml:"notify"`
+	// UPG holds the user private group settings (see README "User private
+	// groups" and "gidNumber from the user private group").
+	UPG    UPG    `yaml:"upg"`
+	Sync   Sync   `yaml:"sync"`
+	Notify Notify `yaml:"notify"`
 
 	// Path is the absolute path of the file the config was loaded from.
 	Path string `yaml:"-"`
@@ -51,21 +54,58 @@ type Source struct {
 	BindDN           string   `yaml:"bind_dn"`
 	BindPassword     string   `yaml:"bind_password"`
 	BindPasswordFile string   `yaml:"bind_password_file"`
-	Users            Search   `yaml:"users"`
-	Groups           Search   `yaml:"groups"`
-	// UPG, if set, is the second group set: user private groups,
-	// replicated to target.upg_base (see README "User private groups").
-	UPG      *UPGSource `yaml:"upg"`
-	PageSize int        `yaml:"page_size"`
+	// UsersBase and GroupsBase are searched one base at a time with the
+	// one filter of each set; an entry under two bases counts once.
+	UsersBase    StringList `yaml:"users_base"`
+	UsersFilter  string     `yaml:"users_filter"`
+	GroupsBase   StringList `yaml:"groups_base"`
+	GroupsFilter string     `yaml:"groups_filter"`
+	// SyncNonMembers makes runs that sync users read users_base and manage
+	// every user found there. Without it (the default) they manage only the
+	// members of the synced groups, found by DN (README "Only group members").
+	SyncNonMembers bool `yaml:"sync_non_members"`
+	PageSize       int  `yaml:"page_size"`
 }
 
-// UPGSource configures the user private group set.
-type UPGSource struct {
+// StringList is a YAML list of strings; a single string is a one-element list.
+type StringList []string
+
+// UnmarshalYAML accepts a string or a list of strings.
+func (l *StringList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var s string
+		if err := n.Decode(&s); err != nil {
+			return err
+		}
+		*l = nil
+		if s != "" {
+			*l = StringList{s}
+		}
+		return nil
+	}
+	var v []string
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	*l = v
+	return nil
+}
+
+// UPG is the top-level upg section. GroupName turns on the gidNumber lookup
+// (users take gidNumber from the AD group of that name); From turns on the
+// separate user private group set, replicated to target.upg_base.
+type UPG struct {
+	// GroupName is a Go template rendered with the user's AD attributes
+	// and .uid set to the user's mapped uid, such as 'u-{{ .uid }}'.
+	GroupName string `yaml:"group_name"`
+	// When is GIDWhenMissing (default) or GIDWhenAlways.
+	When string `yaml:"when"`
 	// From is UPGFromAD (AD groups under Base matching Filter) or
-	// UPGFromUsers (one group per synced user, made by Dolly).
-	From   string `yaml:"from"`
-	Base   string `yaml:"base"`
-	Filter string `yaml:"filter"`
+	// UPGFromUsers (one group per synced user, made by Dolly); "" means no
+	// separate set.
+	From   string     `yaml:"from"`
+	Base   StringList `yaml:"base"`
+	Filter string     `yaml:"filter"`
 	// GIDNumber (from: users) names the mapped user attribute that gives
 	// the group's gidNumber; empty means gidNumber.
 	GIDNumber string `yaml:"gid_number"`
@@ -73,36 +113,25 @@ type UPGSource struct {
 
 // GIDAttr returns the user attribute a UPG made from a user takes its
 // gidNumber from.
-func (u *UPGSource) GIDAttr() string {
+func (u UPG) GIDAttr() string {
 	if u.GIDNumber == "" {
 		return "gidNumber"
 	}
 	return u.GIDNumber
 }
 
-// source.upg.from values.
+// upg.from values.
 const (
 	UPGFromAD    = "ad"
 	UPGFromUsers = "users"
 )
 
-// UPGFrom returns source.upg.from, or "" without a UPG set.
-func (c *Config) UPGFrom() string {
-	if c.Source.UPG == nil {
-		return ""
-	}
-	return c.Source.UPG.From
-}
+// UPGFrom returns upg.from, or "" without a separate UPG set.
+func (c *Config) UPGFrom() string { return c.UPG.From }
 
-// Search is a search base and filter.
-type Search struct {
-	Base   string `yaml:"base"`
-	Filter string `yaml:"filter"`
-	// OnlyGroupMembers (source.users only): runs that sync users manage
-	// only the members of the synced shared groups, found by DN, and never
-	// read the users base. See README "Only group members".
-	OnlyGroupMembers bool `yaml:"only_group_members"`
-}
+// GIDFromUPG reports whether users take gidNumber from a group named by
+// upg.group_name.
+func (c *Config) GIDFromUPG() bool { return c.UPG.GroupName != "" }
 
 // Target is the OpenLDAP side.
 type Target struct {
@@ -133,20 +162,9 @@ type UserMapping struct {
 	Required      []string          `yaml:"required"`
 	CreateOnly    []string          `yaml:"create_only"`
 	Attributes    map[string]string `yaml:"attributes"`
-	GIDFromUPG    *GIDFromUPG       `yaml:"gid_from_upg"`
 }
 
-// GIDFromUPG takes a user's gidNumber from its user private group in AD,
-// found by name (see README "gidNumber from the user private group").
-type GIDFromUPG struct {
-	// GroupName is a Go template rendered with the user's AD attributes
-	// and .uid set to the user's mapped uid, such as 'u-{{ .uid }}'.
-	GroupName string `yaml:"group_name"`
-	// When is GIDWhenMissing (default) or GIDWhenAlways.
-	When string `yaml:"when"`
-}
-
-// gid_from_upg.when values.
+// upg.when values.
 const (
 	GIDWhenMissing = "missing" // only when the AD user has no valid gidNumber
 	GIDWhenAlways  = "always"  // the group's gidNumber wins whenever the group exists
@@ -186,9 +204,14 @@ type Sync struct {
 }
 
 // removedKeys explains config keys that no longer exist, so the unknown-key
-// error says what to do instead of just "not found".
+// error says what to do instead of just "not found". The key is the Go type
+// that held the field, a dot, and the field.
 var removedKeys = map[string]string{
-	"require_member_on_target": "sync.require_member_on_target was removed: a member is now always added to a target group only if its entry exists under users_base; delete the line",
+	"Sync.require_member_on_target": "sync.require_member_on_target was removed: a member is now always added to a target group only if its entry exists under users_base; delete the line",
+	"Source.users":                  "source.users was replaced: write source.users_base (a list of DNs, one \"- DN\" line each) and source.users_filter (source.users.only_group_members was removed: syncing only group members is now the default; set source.sync_non_members: true to sync every user in source.users_base)",
+	"Source.groups":                 "source.groups was replaced: write source.groups_base (a list of DNs, one \"- DN\" line each) and source.groups_filter",
+	"Source.upg":                    "source.upg was moved: write from, base, filter, and gid_number in the top-level upg: section (upg.from, upg.base, upg.filter, upg.gid_number)",
+	"UserMapping.gid_from_upg":      "mapping.users.gid_from_upg was moved: write group_name and when in the top-level upg: section (upg.group_name, upg.when)",
 }
 
 // Notify configures email notifications. An empty SMTPHost disables them.
@@ -307,7 +330,8 @@ func explainRemoved(err error) error {
 	changed := false
 	for i, msg := range te.Errors {
 		for key, why := range removedKeys {
-			if strings.Contains(msg, "field "+key+" not found") {
+			typ, field, _ := strings.Cut(key, ".")
+			if strings.HasSuffix(msg, "field "+field+" not found in type config."+typ) {
 				te.Errors[i] = msg + ": " + why
 				changed = true
 			}
@@ -334,13 +358,13 @@ func (c *Config) applyDefaults() {
 	if c.Source.PageSize == 0 {
 		c.Source.PageSize = 500
 	}
-	if g := c.Mapping.Users.GIDFromUPG; g != nil && g.When == "" {
-		g.When = GIDWhenMissing
+	if c.UPG.GroupName != "" && c.UPG.When == "" {
+		c.UPG.When = GIDWhenMissing
 	}
 	// spec: a bare AD account name becomes the UPN <name>@<domain>, the
-	// domain taken from the DC= components of the users (else groups) base.
-	// A down-level name (DOMAIN\name) is left as it is.
-	c.Source.BindDN = BindName(c.Source.BindDN, c.Source.Users.Base, c.Source.Groups.Base)
+	// domain taken from the DC= components of the first users base (else
+	// the first groups base). A down-level name (DOMAIN\name) is left as it is.
+	c.Source.BindDN = BindName(c.Source.BindDN, append(append([]string(nil), c.Source.UsersBase...), c.Source.GroupsBase...)...)
 }
 
 // BindName returns the AD bind name Dolly uses for bindDN: a bare account
@@ -546,24 +570,19 @@ func (c *Config) Validate() error {
 		add("source.bind_dn: required (a DN, a UPN such as svc-dolly@example.edu, or a bare account name)")
 	case !strings.ContainsAny(b, "=@\\"):
 		// applyDefaults turns a bare name into a UPN when it can.
-		add("source.bind_dn: %q is a bare account name, but source.users.base and source.groups.base have no DC= components to take the domain from; write it as a UPN (name@domain) or a DN", b)
+		add("source.bind_dn: %q is a bare account name, but source.users_base and source.groups_base have no DC= components to take the domain from; write it as a UPN (name@domain) or a DN", b)
 	}
 	checkTLS("source", c.Source.CAFile, c.Source.TLSFingerprint, add)
 	checkPassword("source.bind_password", c.Source.BindPassword, c.Source.BindPasswordFile, true, add)
-	for _, s := range []struct {
-		name string
-		s    Search
-	}{{"source.users", c.Source.Users}, {"source.groups", c.Source.Groups}} {
-		checkDN(s.name+".base", s.s.Base, true, add)
-		if s.name == "source.groups" && s.s.OnlyGroupMembers {
-			add("source.groups.only_group_members: only valid under source.users")
-		}
-		if s.s.Filter == "" {
-			add("%s.filter: required", s.name)
-		} else if _, err := ldap.CompileFilter(s.s.Filter); err != nil {
-			add("%s.filter: %v", s.name, err)
-		}
+	// spec: users_base is needed only when runs read it (sync_non_members);
+	// without it users are found as group members, by DN.
+	checkBases("source.groups_base", c.Source.GroupsBase, true, add)
+	checkBases("source.users_base", c.Source.UsersBase, false, add)
+	if c.Source.SyncNonMembers && len(c.Source.UsersBase) == 0 {
+		add("source.users_base: required with source.sync_non_members: true (or --sync-non-members), which syncs every user found there")
 	}
+	checkFilter("source.users_filter", c.Source.UsersFilter, add)
+	checkFilter("source.groups_filter", c.Source.GroupsFilter, add)
 	if c.Source.PageSize < 1 || c.Source.PageSize > 1000 {
 		add("source.page_size: must be between 1 and 1000 (AD's MaxPageSize), got %d", c.Source.PageSize)
 	}
@@ -726,24 +745,13 @@ func (c *Config) validateMapping(add func(string, ...any)) {
 			}
 			continue
 		}
-		// spec: with gid_from_upg the user's gidNumber may come from its
+		// spec: with upg.group_name the user's gidNumber may come from its
 		// group, so its AD source need not be required.
-		if name == "gidNumber" && u.GIDFromUPG != nil {
+		if name == "gidNumber" && c.GIDFromUPG() {
 			continue
 		}
 		if v, err := CompileValue(name, src); err == nil && v.Attr != "" {
 			hasAll("mapping.users", "required", u.Required, v.Attr)
-		}
-	}
-	if g := u.GIDFromUPG; g != nil {
-		switch v, err := CompileValue("group_name", g.GroupName); {
-		case err == nil && v.Tmpl == nil, g.GroupName == "":
-			add("mapping.users.gid_from_upg.group_name: must be a Go template such as 'u-{{ .uid }}'")
-		case err != nil:
-			add("mapping.users.gid_from_upg.group_name: %v", err)
-		}
-		if g.When != GIDWhenMissing && g.When != GIDWhenAlways {
-			add("mapping.users.gid_from_upg.when: must be %s or %s, got %q", GIDWhenMissing, GIDWhenAlways, g.When)
 		}
 	}
 	if u.RDN == "" {
@@ -857,41 +865,61 @@ func checkTLS(side, caFile string, pins []string, add func(string, ...any)) {
 	}
 }
 
-// checkUPG checks the optional UPG set: source.upg and target.upg_base
-// come together, and upg_base is a base of its own.
+// checkUPG checks the upg section: group_name for the gidNumber lookup,
+// and the separate set, where upg.from and target.upg_base come together
+// and upg_base is a base of its own.
 func (c *Config) checkUPG(add func(string, ...any)) {
-	u, t := c.Source.UPG, c.Target
+	u, t := c.UPG, c.Target
+	if u.GroupName != "" {
+		switch v, err := CompileValue("group_name", u.GroupName); {
+		case err != nil:
+			add("upg.group_name: %v", err)
+		case v.Tmpl == nil:
+			add("upg.group_name: must be a Go template such as 'u-{{ .uid }}'")
+		}
+		if u.When != GIDWhenMissing && u.When != GIDWhenAlways {
+			add("upg.when: must be %s or %s, got %q", GIDWhenMissing, GIDWhenAlways, u.When)
+		}
+	} else if u.When != "" {
+		add("upg.when: set, but upg.group_name is missing")
+	}
 	switch {
-	case u == nil && t.UPGBase == "":
+	case u.From == "" && t.UPGBase == "":
+		if len(u.Base) > 0 || u.Filter != "" || u.GIDNumber != "" {
+			add("upg.base, upg.filter, and upg.gid_number: only used with upg.from; set upg.from or remove them")
+		}
 		return
-	case u == nil:
-		add("target.upg_base: set, but source.upg is missing; set both or neither")
+	case u.From == "":
+		add("target.upg_base: set, but upg.from is missing; set both or neither")
 		return
 	}
 	switch u.From {
 	case UPGFromAD:
-		checkDN("source.upg.base", u.Base, true, add)
+		if len(u.Base) == 0 {
+			add("upg.base: required with from: ad")
+		}
+		checkBases("upg.base", u.Base, false, add)
 		if u.Filter == "" {
-			add("source.upg.filter: required with from: ad")
+			add("upg.filter: required with from: ad")
 		} else if _, err := ldap.CompileFilter(u.Filter); err != nil {
-			add("source.upg.filter: %v", err)
+			add("upg.filter: %v", err)
 		}
 	case UPGFromUsers:
-		if u.Base != "" || u.Filter != "" {
-			add("source.upg.base and source.upg.filter: not used with from: users (the groups are made from the synced users); remove them")
+		if len(u.Base) > 0 || u.Filter != "" {
+			add("upg.base and upg.filter: not used with from: users (the groups are made from the synced users); remove them")
 		}
 		found := false
 		for k := range c.Mapping.Users.Attributes {
 			found = found || strings.EqualFold(k, u.GIDAttr())
 		}
 		if !found {
-			add("source.upg.gid_number: %q is not an attribute in mapping.users.attributes", u.GIDAttr())
+			add("upg.gid_number: %q is not an attribute in mapping.users.attributes", u.GIDAttr())
 		}
 	default:
-		add("source.upg.from: must be %s or %s, got %q", UPGFromAD, UPGFromUsers, u.From)
+		add("upg.from: must be %s or %s, got %q", UPGFromAD, UPGFromUsers, u.From)
 	}
 	if u.From == UPGFromAD && u.GIDNumber != "" {
-		add("source.upg.gid_number: only used with from: users (with from: ad the group mapping gives gidNumber); remove it")
+		add("upg.gid_number: only used with from: users (with from: ad the group mapping gives gidNumber); remove it")
 	}
 	checkDN("target.upg_base", t.UPGBase, true, add)
 	ub, err := ldap.ParseDN(t.UPGBase)
@@ -915,6 +943,28 @@ func (c *Config) checkUPG(add func(string, ...any)) {
 		case d.AncestorOfFold(ub), ub.AncestorOfFold(d):
 			add("target.upg_base and target.%s must not be inside each other", b.name)
 		}
+	}
+}
+
+// checkBases checks a list of source search bases.
+func checkBases(name string, bases []string, required bool, add func(string, ...any)) {
+	if len(bases) == 0 && required {
+		add("%s: at least one DN is required", name)
+	}
+	for i, dn := range bases {
+		checkDN(fmt.Sprintf("%s[%d]", name, i), dn, true, add)
+		// [OU=a,DC=b] in YAML flow style splits a DN at its commas.
+		if d, err := ldap.ParseDN(dn); err == nil && len(bases) > 1 && len(d.RDNs) == 1 {
+			add("%s[%d]: %q looks like part of a DN split at its commas; write one \"- DN\" line per base, or quote each DN in a [ ] list", name, i, dn)
+		}
+	}
+}
+
+func checkFilter(name, filter string, add func(string, ...any)) {
+	if filter == "" {
+		add("%s: required", name)
+	} else if _, err := ldap.CompileFilter(filter); err != nil {
+		add("%s: %v", name, err)
 	}
 }
 

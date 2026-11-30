@@ -14,16 +14,16 @@ import (
 // a truncated or failed read (sizeLimitExceeded, a paging error, a ranged
 // member fetch that stops early) is an error, never a partial result.
 type Source interface {
-	// Users returns every in-scope user (the configured users base and filter).
+	// Users returns every in-scope user (the configured users bases and filter).
 	Users(ctx context.Context) ([]*model.ADObject, error)
 	// Groups returns every in-scope group with all its member DNs.
 	Groups(ctx context.Context) ([]*model.ADObject, error)
-	// UPGGroups returns every group of the UPG set (source.upg with
-	// from: ad) with all its member DNs, or nothing without one.
+	// UPGGroups returns every group of the UPG set (upg.from:
+	// ad) with all its member DNs, or nothing without one.
 	UPGGroups(ctx context.Context) ([]*model.ADObject, error)
 	// Lookup fetches objects by DN (group members not found by the
-	// searches). An object must match the users filter (source.users.filter)
-	// or the groups filter (source.groups.filter), exactly like the
+	// searches). An object must match the users filter (source.users_filter)
+	// or the groups filter (source.groups_filter), exactly like the
 	// searches; one that exists but matches neither is returned in
 	// filtered. DNs that don't exist in AD are in neither list, without an
 	// error.

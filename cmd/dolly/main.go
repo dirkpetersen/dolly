@@ -50,7 +50,7 @@ Usage:
 Commands:
   sync       Read AD and the target, then apply the differences
              [--users|--groups] [--dry-run] [--force] [--debug] [-v]
-             [--only-group-members] [--upg-prefix PREFIX] [--only-groups NAME,...]
+             [--sync-non-members] [--upg-prefix PREFIX] [--only-groups NAME,...]
   adopt      One-time takeover of an existing tree [--dry-run] [--debug] [-v]
   unlock     Show and remove the run lock after a crash [--yes]
   check      Test connectivity, binds, search scopes, size limits, and SMTP
@@ -63,6 +63,7 @@ Commands:
   fetch-cert Print a server's TLS certificate chain and fingerprint, or write URLs and pins to the config
              URL [--out FILE]
              --source URL... [--target URL] [--config FILE] [--yes]
+  skill      Install the dolly-ldap Claude Code skill (~/.claude/skills/)
   version    Print the version
 
 Every command that reads the config accepts --config FILE. Without it Dolly
@@ -92,6 +93,7 @@ func commands() []command {
 		{"config", "Create or edit the config interactively: servers and their certificates, binds, bases, and the group schema.", runConfigWizard},
 		{"uninstall", "Remove the systemd --user units and the binary. The config is kept.", runUninstall},
 		{"fetch-cert", "Print an LDAP server's TLS certificate chain and the tls_fingerprint line for its leaf, or write URLs and pins to the config (--source, --target).", runFetchCert},
+		{"skill", skillHelp, runSkill},
 		{"version", "Print the version.", runVersion},
 	}
 }
@@ -124,8 +126,8 @@ func newFlags(name, help string, stderr io.Writer, extra string) *flag.FlagSet {
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: dolly %s [flags]\n\n%s\n\nFlags:\n", name, help)
 		fs.VisitAll(func(f *flag.Flag) {
-			if f.Name == "fixture" {
-				return // documented in extra
+			if f.Name == "fixture" || f.Usage == "" {
+				return // documented in extra, or a removed flag kept for its error
 			}
 			fmt.Fprintf(stderr, "  --%-10s %s\n", f.Name, f.Usage)
 		})
@@ -164,8 +166,9 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	dryRun := fs.Bool("dry-run", false, "print the plan without writing or taking the lock")
 	force := fs.Bool("force", false, "apply even if the mass-deletion guard trips")
 	var ov overrides
-	fs.BoolVar(&ov.onlyGroupMembers, "only-group-members", false, "user entries only for members of the synced groups, found by DN; the users base is not read (source.users.only_group_members: true)")
-	fs.Func("upg-prefix", "take each user's gidNumber from the AD group named PREFIX<uid> (gid_from_upg with when: always); PREFIX is plain text, not empty, without {{", func(v string) error {
+	fs.BoolVar(&ov.syncNonMembers, "sync-non-members", false, "read source.users_base and give every user found there an entry, not only the members of the synced groups (source.sync_non_members: true)")
+	fs.BoolFunc("only-group-members", "", func(string) error { return errOnlyGroupMembers })
+	fs.Func("upg-prefix", "take each user's gidNumber from the AD group named PREFIX<uid> (upg.group_name 'PREFIX{{ .uid }}' with when: always); PREFIX is plain text, not empty, without {{", func(v string) error {
 		if v == "" {
 			return errors.New("must not be empty")
 		}
@@ -208,6 +211,8 @@ func runAdopt(args []string, stdout, stderr io.Writer) int {
 	return plan("adopt", *cfgPath, *fix, *dryRun, false, *show, overrides{}, planner.Options{Adopt: true}, stdout, stderr)
 }
 
+var errOnlyGroupMembers = errors.New("--only-group-members was removed: it is now the default; use --sync-non-members to sync every user in source.users_base")
+
 var errOnlyGroups = errors.New("--only-groups needs a comma-separated list of group sAMAccountNames, such as --only-groups hpc,staff")
 
 // parseOnlyGroups splits a --only-groups value. An empty value or element is
@@ -227,29 +232,29 @@ func parseOnlyGroups(v string) ([]string, error) {
 
 // overrides are the sync flags that change the config for one run.
 type overrides struct {
-	onlyGroupMembers bool    // --only-group-members
-	upgPrefix        *string // --upg-prefix, nil if not given
+	syncNonMembers bool    // --sync-non-members
+	upgPrefix      *string // --upg-prefix, nil if not given
 }
 
 // apply changes cfg for this run and returns a line for the plan output,
 // or "". cfg must be validated again afterwards.
 //
-// spec: --upg-prefix P is the gid_from_upg block of the docs with when:
+// spec: --upg-prefix P is the upg.group_name setting of the docs with when:
 // always: group_name 'P{{ .uid }}', and gidNumber's source left out of
 // mapping.users.required, since the group gives it.
 func (o overrides) apply(cfg *config.Config) string {
-	if o.onlyGroupMembers {
-		cfg.Source.Users.OnlyGroupMembers = true
+	if o.syncNonMembers {
+		cfg.Source.SyncNonMembers = true
 	}
 	if o.upgPrefix == nil {
 		return ""
 	}
 	u := &cfg.Mapping.Users
-	note := fmt.Sprintf("--upg-prefix %s: gidNumber from the AD group named %s<uid> (gid_from_upg, when: always)", *o.upgPrefix, *o.upgPrefix)
-	if u.GIDFromUPG != nil {
-		note += "; replaces mapping.users.gid_from_upg of the config for this run"
+	note := fmt.Sprintf("--upg-prefix %s: gidNumber from the AD group named %s<uid> (upg.group_name, when: always)", *o.upgPrefix, *o.upgPrefix)
+	if cfg.GIDFromUPG() {
+		note += "; replaces upg.group_name of the config for this run"
 	}
-	u.GIDFromUPG = &config.GIDFromUPG{GroupName: *o.upgPrefix + "{{ .uid }}", When: config.GIDWhenAlways}
+	cfg.UPG.GroupName, cfg.UPG.When = *o.upgPrefix+"{{ .uid }}", config.GIDWhenAlways
 	for name, src := range u.Attributes {
 		if !strings.EqualFold(name, "gidNumber") {
 			continue
@@ -681,7 +686,7 @@ var (
 // target's users_base in full. A groups-only run reads neither: AD members
 // are fetched by DN, and the target is asked only about the uids those
 // members need (batched lookups), so a huge or size-limited users_base
-// never has to be read. With only_group_members, a run that syncs users
+// never has to be read. Without sync_non_members, a run that syncs users
 // fetches its AD users by DN like a groups-only run, but still reads the
 // target's users_base in full.
 func readLive(ctx context.Context, cfg *config.Config, opt planner.Options, stderr, progress io.Writer) (*fixture.Snapshots, error) {

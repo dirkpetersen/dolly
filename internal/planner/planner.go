@@ -32,18 +32,18 @@ type Options struct {
 	OnlyGroups []string
 }
 
-// ReadADUsers reports whether the run must read the AD users base: in runs
-// that sync users and in adopt, except with source.users.only_group_members,
-// where a sync finds its users by DN through the groups (adopt still reads
-// the users base).
+// ReadADUsers reports whether the run must read the AD users bases: only
+// with source.sync_non_members, in runs that sync users and in adopt (so
+// adopt never claims users the next members-only sync treats as gone).
+// Otherwise users are found by DN through the groups.
 func (o Options) ReadADUsers(cfg *config.Config) bool {
-	return o.Adopt || o.Users && !cfg.Source.Users.OnlyGroupMembers
+	return (o.Users || o.Adopt) && cfg.Source.SyncNonMembers
 }
 
-// onlyGroupMembers reports whether the users plan holds only members of the
-// shared groups (source.users.only_group_members, in a sync of users).
-func (p *planner) onlyGroupMembers() bool {
-	return p.opt.Users && !p.opt.Adopt && p.cfg.Source.Users.OnlyGroupMembers
+// membersOnly reports whether the users plan holds only members of the
+// shared groups (a sync of users without source.sync_non_members).
+func (p *planner) membersOnly() bool {
+	return p.opt.Users && !p.opt.Adopt && !p.cfg.Source.SyncNonMembers
 }
 
 // Build computes the plan. It does no I/O. The snapshots are not modified.
@@ -100,7 +100,7 @@ type adUser struct {
 }
 
 // adGroup is a synced group, mapped to its target form: an AD group of the
-// shared set or the UPG set, or a UPG made from a user (source.upg.from:
+// shared set or the UPG set, or a UPG made from a user (upg.from:
 // users; obj is then the user, and its GUID keys the group's record).
 type adGroup struct {
 	obj   *model.ADObject
@@ -141,7 +141,7 @@ type planner struct {
 	userAttrs, groupAttrs []string // sorted mapped attribute names
 	memberMode, uidMode   bool
 	placeholder           string
-	// gid_from_upg: AD groups by lowercased name (DN order), and the names
+	// upg.group_name: AD groups by lowercased name (DN order), and the names
 	// whose duplicates were already reported.
 	upgByName map[string][]upgGroup
 	upgWarned map[string]bool
@@ -154,7 +154,7 @@ type planner struct {
 	members      map[string]*adUser         // GUID -> users that can be group members (dedup winners)
 	users        map[string]*adUser         // GUID -> managed user entries (dedup winners with all required attrs)
 	groups       map[string]*adGroup        // GUID -> synced in-scope AD groups of both sets (dedup winners)
-	userUPGs     map[string]*adGroup        // user GUID -> UPG made from the user (source.upg.from: users)
+	userUPGs     map[string]*adGroup        // user GUID -> UPG made from the user (upg.from: users)
 	groupMembers map[string][]*model.ADObject
 	listed       map[string]bool   // GUIDs of the groups --only-groups names; nil plans all
 	ignoredWhy   map[string]string // GUID -> why an object is not managed
@@ -234,10 +234,10 @@ func newPlanner(ad *model.ADSnapshot, tgt *model.TargetSnapshot, recs *model.Rec
 		}
 		p.groupVals[name] = v
 	}
-	if g := cfg.Mapping.Users.GIDFromUPG; g != nil {
-		v, err := config.CompileValue("group_name", g.GroupName)
+	if cfg.GIDFromUPG() {
+		v, err := config.CompileValue("group_name", cfg.UPG.GroupName)
 		if err != nil || v.Tmpl == nil {
-			return nil, fmt.Errorf("mapping.users.gid_from_upg.group_name: must be a Go template (%v)", err)
+			return nil, fmt.Errorf("upg.group_name: must be a Go template (%v)", err)
 		}
 		p.upgName = v
 	}
@@ -312,7 +312,7 @@ func (p *planner) prepare(ad *model.ADSnapshot) error {
 		}
 	}
 
-	if p.cfg.Mapping.Users.GIDFromUPG != nil {
+	if p.cfg.GIDFromUPG() {
 		p.indexUPGs(objs)
 	}
 	// spec: every user with a mapped uid can be a group member; only users
@@ -361,7 +361,7 @@ func (p *planner) prepare(ad *model.ADSnapshot) error {
 			continue
 		}
 		p.validUsers[o.GUID] = u
-		if u.gidFromUPG && o.InScope && !p.onlyGroupMembers() && p.opt.OnlyGroups == nil { // else counted below for the managed users
+		if u.gidFromUPG && o.InScope && !p.membersOnly() && p.opt.OnlyGroups == nil { // else counted below for the managed users
 			p.plan.Counts.GIDFromUPG++
 		}
 	}
@@ -412,10 +412,10 @@ func (p *planner) prepare(ad *model.ADSnapshot) error {
 	// search base. Duplicate uids are resolved once over both sets, so a
 	// name means the same AD user as a member and as an entry.
 	//
-	// spec: with only_group_members, only the valid members of the shared
+	// spec: without sync_non_members, only the valid members of the shared
 	// set get user entries: in-scope users are not managed for being in the
 	// users base, and a member of a UPG only stays without an entry.
-	only := p.onlyGroupMembers()
+	only := p.membersOnly()
 	byGUID := map[string]*adUser{}
 	for guid, u := range p.validUsers {
 		if u.obj.InScope && !only {
@@ -670,7 +670,7 @@ func badIDs(attrs map[string][]string, names ...string) string {
 
 // noEntryLabel names what a member user lacks for its own entry, for the
 // members-skipped summary: the missing AD attributes, else the invalid ID
-// (why is the badIDs or gid_from_upg result). "" when nothing lacks.
+// (why is the badIDs or upg.group_name result). "" when nothing lacks.
 func noEntryLabel(miss []string, attrs map[string][]string, why string) string {
 	switch {
 	case len(miss) > 0:
@@ -680,7 +680,7 @@ func noEntryLabel(miss []string, attrs map[string][]string, why string) string {
 	case badIDs(attrs, "uidNumber") != "":
 		return "no valid uidNumber"
 	}
-	return "no valid gidNumber" // a bad gidNumber, or none from gid_from_upg
+	return "no valid gidNumber" // a bad gidNumber, or none from upg.group_name
 }
 
 // upgGroup is an AD group that can give a user its gidNumber.
@@ -691,7 +691,7 @@ type upgGroup struct {
 
 // indexUPGs indexes the in-scope AD groups that pass the group mapping
 // (required attributes, a gidNumber) by lowercased name, in DN order: the
-// UPG set with source.upg.from: ad, otherwise the shared set.
+// UPG set with upg.from: ad, otherwise the shared set.
 func (p *planner) indexUPGs(objs []*model.ADObject) {
 	p.upgByName, p.upgWarned = map[string][]upgGroup{}, map[string]bool{}
 	fromAD := p.cfg.UPGFrom() == config.UPGFromAD
@@ -713,15 +713,15 @@ func (p *planner) indexUPGs(objs []*model.ADObject) {
 	}
 }
 
-// gidFromUPG applies mapping.users.gid_from_upg to u: it sets u's gidNumber
+// gidFromUPG applies upg.group_name to u: it sets u's gidNumber
 // from the AD group named by group_name when the user has no valid one
 // (when: missing) or whenever the group exists (when: always). It returns
 // why the user has no usable gidNumber, or "".
 func (p *planner) gidFromUPG(u *adUser) string {
-	g := p.cfg.Mapping.Users.GIDFromUPG
-	if g == nil {
+	if !p.cfg.GIDFromUPG() {
 		return ""
 	}
+	g := p.cfg.UPG
 	key := "gidNumber"
 	for _, a := range p.userAttrs {
 		if strings.EqualFold(a, key) {
@@ -742,7 +742,7 @@ func (p *planner) gidFromUPG(u *adUser) string {
 	data["uid"] = u.uid
 	var b bytes.Buffer
 	if err := p.upgName.Tmpl.Execute(&b, data); err != nil {
-		return "gid_from_upg.group_name: " + err.Error()
+		return "upg.group_name: " + err.Error()
 	}
 	name := strings.TrimSpace(b.String())
 	cands := p.upgByName[strings.ToLower(name)]
@@ -750,14 +750,14 @@ func (p *planner) gidFromUPG(u *adUser) string {
 	case len(cands) == 0 && ownOK:
 		return "" // when: always, but no group: the user's own value stays
 	case len(cands) == 0 && len(own) == 0:
-		return fmt.Sprintf("has no gidNumber, and no AD group is named %q (gid_from_upg)", name)
+		return fmt.Sprintf("has no gidNumber, and no AD group is named %q (upg.group_name)", name)
 	case len(cands) == 0:
-		return fmt.Sprintf("%s, and no AD group is named %q (gid_from_upg)", badIDs(map[string][]string{key: own}, key), name)
+		return fmt.Sprintf("%s, and no AD group is named %q (upg.group_name)", badIDs(map[string][]string{key: own}, key), name)
 	}
 	if len(cands) > 1 && !p.upgWarned[strings.ToLower(name)] {
 		p.upgWarned[strings.ToLower(name)] = true
 		for _, c := range cands[1:] {
-			p.warn(WarnDuplicate, c.obj.DN, fmt.Sprintf("another AD group is also named %q; gid_from_upg uses the first by DN, %s", name, cands[0].obj.DN))
+			p.warn(WarnDuplicate, c.obj.DN, fmt.Sprintf("another AD group is also named %q; upg.group_name uses the first by DN, %s", name, cands[0].obj.DN))
 		}
 	}
 	c := cands[0]
@@ -819,12 +819,12 @@ func (p *planner) mapGroup(o *model.ADObject, kind model.RecordKind) (*adGroup, 
 	return &adGroup{obj: o, attrs: attrs, cn: cn, dn: model.BuildDN(p.cfg.Mapping.Groups.RDN, cn, p.base(kind)), kind: kind, names: p.groupAttrs}, nil
 }
 
-// makeUserUPGs makes the UPG of every managed user (source.upg.from:
+// makeUserUPGs makes the UPG of every managed user (upg.from:
 // users): cn (the group RDN) = the uid, gidNumber = the user's gidNumber
-// (after gid_from_upg), and the user as its only member. The group is keyed
+// (after upg.group_name), and the user as its only member. The group is keyed
 // by the user's objectGUID, so a uid rename renames the group.
 func (p *planner) makeUserUPGs() {
-	rdn, from := p.cfg.Mapping.Groups.RDN, p.cfg.Source.UPG.GIDAttr()
+	rdn, from := p.cfg.Mapping.Groups.RDN, p.cfg.UPG.GIDAttr()
 	for _, guid := range model.SortedKeys(p.users) {
 		u := p.users[guid]
 		gid := attrFold(u.attrs, from)
@@ -942,9 +942,9 @@ func (p *planner) finish() {
 	g.MaxDeleteMin = p.cfg.Sync.MaxDeleteMin
 	g.MaxDeletePercent = p.cfg.Sync.MaxDeletePercent
 	g.UsersRead = p.plan.ADUsersRead
-	if p.onlyGroupMembers() {
+	if p.membersOnly() {
 		// The zero-users check counts the users found through the groups.
-		g.OnlyGroupMembers, g.UsersRead, g.ADUsers = true, true, len(p.users)
+		g.MembersOnly, g.UsersRead, g.ADUsers = true, true, len(p.users)
 	}
 	if !p.opt.Adopt {
 		g.evaluate()
@@ -978,7 +978,7 @@ func (p *planner) finish() {
 // it exceeds both max_delete_min and max_delete_percent of what Dolly owns.
 // AD returning no users or no groups trips it too (no users only when the
 // users base was read; a groups-only run doesn't read it; with
-// only_group_members, no users means no group member gets a user entry). Local memberships
+// sync_non_members false, no users means no group member gets a user entry). Local memberships
 // removed by a prune (LocalRemovals) are reported but don't count: Dolly
 // doesn't own them, so they are no part of the percentage's denominator.
 func (g *Guard) evaluate() {
@@ -991,8 +991,8 @@ func (g *Guard) evaluate() {
 	check("membership", g.MembershipRemovals, g.OwnedMemberships)
 	check("user", g.UserRemovals, g.OwnedUsers)
 	switch {
-	case g.UsersRead && g.ADUsers == 0 && g.OnlyGroupMembers:
-		g.Reasons = append(g.Reasons, "no member of the synced groups can get a user entry (only_group_members)")
+	case g.UsersRead && g.ADUsers == 0 && g.MembersOnly:
+		g.Reasons = append(g.Reasons, "no member of the synced groups can get a user entry (sync_non_members is false)")
 	case g.UsersRead && g.ADUsers == 0:
 		g.Reasons = append(g.Reasons, "AD returned no users")
 	}

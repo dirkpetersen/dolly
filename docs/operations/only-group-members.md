@@ -1,39 +1,60 @@
-# Only group members
+# Group members only (the default)
 
-By default, a run that syncs users reads every user under `source.users.base` and gives each valid user an entry on the target. Sometimes you only want entries for the members of the groups you replicate. For example, you replicate one OU of groups, and the users live somewhere else in a large directory.
+By default, a run that syncs users gives an entry on the target only to the members of the groups you replicate. Dolly finds these users by DN, as members of the groups, and doesn't read an AD users base. This fits when you replicate one OU of groups, and the users live somewhere else in a large directory.
+
+To give every valid user under a users base an entry, set `sync_non_members: true`. See [Syncing non-members](#syncing-non-members).
 
 ## Configuration
 
+The default needs no users base:
+
 ```yaml
 source:
-  users:
-    base: OU=People,DC=example,DC=edu
-    filter: (&(objectClass=user)(objectCategory=person))
-    only_group_members: true
+  groups_base:
+    - OU=Groups,DC=example,DC=edu
+  groups_filter: (objectClass=group)
+  users_filter: (&(objectClass=user)(objectCategory=person))
+  sync_non_members: false
 ```
 
-The default is `false`. `dolly sync --only-group-members` sets it to `true` for one run.
+`source.users_base` is optional in this mode. Write it as a list of DNs, one `- DN` line each. It gives a bare `bind_dn` its domain. If it is empty, the domain comes from the first `groups_base` entry.
 
 ## Which users get an entry
 
 A user gets an entry when all of these are true:
 
-- It is a member of a synced shared group (`source.groups`). Nested groups are flattened first, so members of child groups count.
-- It matches `source.users.filter`.
+- It is a member of a synced shared group (`source.groups_base`). Nested groups are flattened first, so members of child groups count.
+- It matches `source.users_filter`.
 - It has every attribute in `mapping.users.required`.
 
 These users do **not** get an entry:
 
-- A user in the users base that is in no synced group.
-- A user whose only group is a user private group (`source.upg`). UPG members do not count.
+- A user that is in no synced group.
+- A user whose only group is a user private group of a separate UPG set (`upg.from`). UPG members do not count.
 
 Nothing happens to a user that has no entry and is not a member.
 
 ## How Dolly finds the users
 
-Dolly doesn't search `source.users.base`. It fetches each group member by DN, with base-scope lookups, several at a time. This is the same path that a `--groups` run uses. Each lookup must still match `source.users.filter` or `source.groups.filter`. A member that matches neither is skipped and counted as filtered. Because of this, members outside the users base get entries too.
+Dolly doesn't search any users base. It fetches each group member by DN, with base-scope lookups, several at a time. This is the same path that a `--groups` run uses. Each lookup must still match `source.users_filter` or `source.groups_filter`. A member that matches neither is skipped and counted as filtered. Because of this, members outside any users base get entries too.
 
-`source.users.base` is still required. It gives a bare `bind_dn` its domain, and `dolly adopt` reads it. On the target, a run that syncs users still reads all of `users_base`.
+On the target, a run that syncs users still reads all of `users_base`.
+
+## Syncing non-members
+
+Set `sync_non_members: true`, or run `dolly sync --sync-non-members` for one run:
+
+```yaml
+source:
+  users_base:
+    - OU=People,DC=example,DC=edu
+  users_filter: (&(objectClass=user)(objectCategory=person))
+  sync_non_members: true
+```
+
+Then Dolly reads every `users_base` entry (a paged search per base, results merged, an entry found under two bases counted once) and gives every valid user an entry, also if the user is in no group. `source.users_base` is required in this mode.
+
+The old flag `--only-group-members` and the old key `source.users.only_group_members` were removed. Using them is an error, because this mode is now the default.
 
 ## Users that leave their groups
 
@@ -42,12 +63,14 @@ A Dolly-managed user that is no longer a member of a synced group is treated lik
 - It loses its Dolly-owned memberships at once.
 - Its entry is deleted only by the usual prune rules: `sync.prune_users` and `sync.prune_after_days`.
 
+This also applies when you change `sync_non_members` from `true` to `false`: users that are in no group lose their memberships, and their entries follow the prune rules.
+
 ## Guard
 
-The [mass-deletion guard](../how-it-works/index.md#guard) checks that AD returned users. In this mode it counts the users found through the groups, not the users in the users base. If no group member can get a user entry, the guard trips:
+The [mass-deletion guard](../how-it-works/index.md#guard) checks that AD returned users. With `sync_non_members: false` it counts the users found through the groups. If no group member can get a user entry, the guard trips:
 
 ```text
-no member of the synced groups can get a user entry (only_group_members)
+no member of the synced groups can get a user entry (sync_non_members is false)
 ```
 
 A run with zero groups trips the guard as always.
@@ -56,8 +79,8 @@ A run with zero groups trips the guard as always.
 
 - `dolly sync` and `dolly sync --users`: yes.
 - `dolly sync --groups`: no. A groups-only run reads no users base anyway.
-- `dolly adopt`: no. It still claims the users of the users base. The first sync then treats the users that are in no group as gone.
-- `dolly check`: an empty or failing search of the users base is a warning (`!`), not a failure.
+- `dolly adopt`: claims the users found as members of the synced groups (by DN lookup), the same users the following sync manages. It reads the users base only with `sync_non_members: true`.
+- `dolly check`: with `sync_non_members: false`, an empty or failing search of the users base is a warning (`!`), not a failure. With no `users_base`, it prints `users base: none set (source.users_base); users are found as members of the synced groups`.
 
 ## Summary line
 

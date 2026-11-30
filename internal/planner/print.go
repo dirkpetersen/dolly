@@ -44,14 +44,14 @@ func (p *Plan) Print(w io.Writer) {
 	if p.OnlyGroups > 0 {
 		fmt.Fprintf(w, "Groups: only %d listed (--only-groups); nothing else is treated as gone\n", p.OnlyGroups)
 	}
-	if p.Guard.OnlyGroupMembers {
+	if p.Guard.MembersOnly {
 		fmt.Fprintf(w, "Users: only group members (%d found by DN lookup)\n", p.Guard.ADUsers)
 	}
 	switch p.UPG {
 	case "ad":
-		fmt.Fprintf(w, "AD: %d user private groups (source.upg)\n", c.ADUPGs)
+		fmt.Fprintf(w, "AD: %d user private groups (upg.from: ad)\n", c.ADUPGs)
 	case "users":
-		fmt.Fprintf(w, "AD: user private groups are made from the synced users (source.upg); a run that syncs users syncs them\n")
+		fmt.Fprintf(w, "AD: user private groups are made from the synced users (upg.from: users); a run that syncs users syncs them\n")
 	}
 	users := fmt.Sprintf("%d user entries", c.TargetUsers)
 	if !p.TargetUsersRead {
@@ -184,7 +184,7 @@ func (p *Plan) Print(w io.Writer) {
 		fmt.Fprintf(w, "  ignored:     %d entries missing required attributes\n", c.IgnoredEntries)
 	}
 	if p.Users && c.GIDFromUPG > 0 {
-		fmt.Fprintf(w, "  gidNumber:   %d users take it from their UPG group (gid_from_upg)\n", c.GIDFromUPG)
+		fmt.Fprintf(w, "  gidNumber:   %d users take it from their UPG group (upg.group_name)\n", c.GIDFromUPG)
 	}
 	// Not a warning: members without a target entry are expected in a
 	// groups-only deployment and are picked up once the entry exists.
