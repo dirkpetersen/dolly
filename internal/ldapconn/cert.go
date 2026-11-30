@@ -110,6 +110,13 @@ var SystemRoots = x509.SystemCertPool
 // package writes no config. It is read once per Dial.
 var PinChanged func(rawURL, fingerprint string)
 
+// PinnedCASent, if set, is called when a pinned server's leaf matches a pin
+// and the server also sent CA certificates that the leaf verifies against
+// (with the hostname), while the system roots don't verify it: that side
+// can use a ca_file instead of the pins. rawURL is the URL dialed. The
+// command layer decides; this package writes no config. Read once per Dial.
+var PinnedCASent func(rawURL string)
+
 // VerifyChain verifies chain (leaf first, as the server sent it) for host:
 // a full x509 verification with the hostname, the chain's other
 // certificates as intermediates, and as roots the system roots plus cas.
@@ -204,14 +211,16 @@ func DecideTrust(hosts []string, chains [][]*x509.Certificate) (Trust, error) {
 // pinnedConfig accepts a server only if its leaf certificate's SHA-256
 // matches one of pins, or, if it matches none (a renewed certificate), if
 // the chain verifies against the system roots with the hostname check; then
-// changed (if not nil) is told the new fingerprint.
+// changed (if not nil) is told the new fingerprint. caSent (if not nil) is
+// called for a matching leaf that verifies against the CA certificates the
+// server sent but not against the system roots (see PinnedCASent).
 //
 // spec: the pin authenticates the server, so the CA chain, expiry, and
 // hostname are not checked for a matching leaf. This is the only place
 // Dolly sets InsecureSkipVerify, and only together with VerifyConnection
 // (which Go runs on every handshake, resumed ones included), which accepts
 // only a pinned leaf or a full x509 verification against the system roots.
-func pinnedConfig(host string, pins []string, changed func(string)) (*tls.Config, error) {
+func pinnedConfig(host string, pins []string, changed func(string), caSent func()) (*tls.Config, error) {
 	want := map[string]bool{}
 	for _, p := range pins {
 		fp, err := ParseFingerprint(p)
@@ -230,6 +239,10 @@ func pinnedConfig(host string, pins []string, changed func(string)) (*tls.Config
 			}
 			fp := Fingerprint(cs.PeerCertificates[0])
 			if want[fp] {
+				if caSent != nil && len(cs.PeerCertificates) > 1 && VerifyChain(host, cs.PeerCertificates, nil) != nil &&
+					VerifyChain(host, cs.PeerCertificates, cs.PeerCertificates[1:]) == nil {
+					caSent()
+				}
 				return nil
 			}
 			if err := VerifyChain(host, cs.PeerCertificates, nil); err != nil {
@@ -241,6 +254,42 @@ func pinnedConfig(host string, pins []string, changed func(string)) (*tls.Config
 			return nil
 		},
 	}, nil
+}
+
+// FetchPinnedChain connects to an ldaps:// or ldap:// URL (StartTLS for
+// ldap://) without credentials and returns the chain of a completed TLS
+// handshake that pins (see pinnedConfig) accepted. Unlike FetchChain, the
+// server has then proved that it holds the leaf's private key, so the
+// certificates it sent with a pinned leaf are authenticated by that key.
+func FetchPinnedChain(ctx context.Context, rawURL string, pins []string, timeout time.Duration) ([]*x509.Certificate, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	addr, err := hostPort(u)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := pinnedConfig(u.Hostname(), pins, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	deadline, _ := ctx.Deadline()
+	if err := raw.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	c, err := secure(ctx, raw, addr, strings.ToLower(u.Scheme), true, cfg)
+	if err != nil {
+		return nil, timeoutHint(err, timeout)
+	}
+	return c.(*tls.Conn).ConnectionState().PeerCertificates, nil
 }
 
 // FetchChain connects to an ldaps:// or ldap:// URL (StartTLS for ldap://),

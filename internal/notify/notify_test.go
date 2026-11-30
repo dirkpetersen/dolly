@@ -392,3 +392,12 @@ func TestComposePinUpdated(t *testing.T) {
 		t.Errorf("%s\n%s", m.Subject, m.Body)
 	}
 }
+
+func TestComposeTrustSwitched(t *testing.T) {
+	line := "target: switched from tls_fingerprint to ca_file target-ca.pem (CA: Corp Issuing, Corp Root); renewed server certificates from this CA now work without a change"
+	m := Compose(Decision{Send: true, Reasons: []Reason{ReasonPinUpdated}}, nil,
+		Report{Command: "sync", Host: "h", End: time.Now(), TrustSwitched: []string{line}})
+	if m.Subject != "h dolly sync: TLS trust changed" || !strings.Contains(m.Body, "TLS: "+line+".") {
+		t.Errorf("%s\n%s", m.Subject, m.Body)
+	}
+}

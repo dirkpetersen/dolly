@@ -386,6 +386,7 @@ func realRun(cmd string, cfg *config.Config, force bool, sh show, opt planner.Op
 	// system CAs is accepted and its pin updated; the warning is captured,
 	// so it is in cn=status and the mail.
 	pins, stopPins := watchPins(cfg.Path, stderr, false)
+	pins.debug = sh.debug
 	defer stopPins()
 	sb := cfg.Target.StateBase
 	conn, err := dialWriter(cfg)
@@ -427,13 +428,22 @@ func realRun(cmd string, cfg *config.Config, force bool, sh show, opt planner.Op
 			fmt.Fprintf(stderr, "dolly %s: --only-groups: cn=status not written, no notification sent\n", cmd)
 			return
 		}
+		// A pinned side whose servers sent their CA switches to ca_file
+		// now, so the line is in the captured output and the mail. Only
+		// after a successful run: a failed or stopped run writes no config,
+		// and the time is bounded (one fetch per URL plus the AIA lookups).
+		if failure == "" && ctx.Err() == nil {
+			mctx, mcancel := context.WithTimeout(context.Background(), time.Duration(len(cfg.Source.URLs)+4)*cfg.Sync.NetworkTimeout.Duration)
+			pins.Migrate(mctx)
+			mcancel()
+		}
 		sctx, cancel := fresh()
 		defer cancel()
 		end := time.Now()
 		notes := func(before []string) map[string]string {
 			r := notify.Report{
 				Command: cmd, ConfigPath: cfg.Path, Start: start, End: end, Failure: failure,
-				Changed: res != nil && res.Applied > 0, Plan: p, Output: capture.String(), PinsUpdated: pins.URLs(),
+				Changed: res != nil && res.Applied > 0, Plan: p, Output: capture.String(), PinsUpdated: pins.URLs(), TrustSwitched: pins.Switched(),
 			}
 			if lock != nil {
 				r.BrokeLock = lock.Broke
@@ -822,8 +832,10 @@ func runUnlock(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dolly unlock: %v\n", err)
 		return exitError
 	}
-	_, stopPins := watchPins(cfg.Path, stderr, false)
+	pins, stopPins := watchPins(cfg.Path, stderr, false)
+	pins.debug = true // interactive: show why a ca_file has no root
 	defer stopPins()
+	defer pins.Migrate(context.Background())
 	conn, err := dialWriter(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "dolly unlock: %v\n", err)

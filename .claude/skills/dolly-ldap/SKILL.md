@@ -140,3 +140,22 @@ changed`. A `warning: ... updating tls_fingerprint in FILE failed` line means
 the run went on but the config is unchanged: fix the file permissions or edit
 the pin by hand. A changed certificate that does not verify fails: run
 `dolly fetch-cert URL` and compare the fingerprint with the server.
+
+The `source-ca.pem`/`target-ca.pem` gets the root CA too when the servers
+send only an intermediate: Dolly follows its AIA `caIssuers` URL and keeps
+the root only if it is self-signed and signed the intermediate (it never
+fetches an intermediate). Without a root, the
+intermediate is the anchor for now: each real run (sync, adopt, unlock,
+check) tries again, also through AD's `ldap:///` URLs with the bind account,
+and adds the root to Dolly's own `*-ca.pem` (`added the root CA ... to
+ca_file`, mailed once; the reason for a failure shows only in `dolly check`,
+`unlock`, and `--debug`). A `ca_file` with another name is never changed.
+
+A pinned side whose servers send their CA (an internal AD CA, for example)
+switches itself to `ca_file` in a real run (sync, adopt, unlock, check):
+every URL must complete a TLS handshake that its pin accepts, the root comes through AIA (`http(s)://`, or
+AD's `ldap:///` read with the bind account), and every leaf must verify.
+Look for `switched from tls_fingerprint to ca_file` in the output or a mail
+with the subject `TLS trust changed` (sent once). `tls_fingerprint
+kept, the switch to ca_file failed` is only information: the pins still work,
+and the next run tries again. A `--dry-run` writes nothing.

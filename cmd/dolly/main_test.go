@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dirkpetersen/dolly/internal/check"
+	"github.com/dirkpetersen/dolly/internal/config"
 	"github.com/dirkpetersen/dolly/internal/install"
 	"github.com/dirkpetersen/dolly/internal/ldapconn"
 )
@@ -65,6 +67,14 @@ func TestMain(m *testing.M) {
 		return nil, errors.New("test guard: set checkDial to a fake")
 	}
 	notifyOptions.Dial = localOnly
+	aiaDial = func(context.Context, *config.Config, string) (ldapconn.Searcher, func(), error) {
+		return nil, nil, errors.New("test guard: set aiaDial to a fake")
+	}
+	issuerFetch = func(*config.Config, string, time.Duration) ldapconn.IssuerFetcher {
+		return func(context.Context, string) ([]*x509.Certificate, error) {
+			return nil, errors.New("test guard: set issuerFetch to a fake")
+		}
+	}
 	os.Exit(m.Run())
 }
 

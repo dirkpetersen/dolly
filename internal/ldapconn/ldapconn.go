@@ -62,7 +62,11 @@ func Dial(ctx context.Context, o Options) (*ldap.Conn, error) {
 	if hook := PinChanged; hook != nil {
 		changed = func(fp string) { hook(o.URL, fp) }
 	}
-	tlsCfg, err := tlsConfig(u.Hostname(), o.CAFile, o.Pins, changed)
+	var caSent func()
+	if hook := PinnedCASent; hook != nil {
+		caSent = func() { hook(o.URL) }
+	}
+	tlsCfg, err := tlsConfig(u.Hostname(), o.CAFile, o.Pins, changed, caSent)
 	if err != nil {
 		return nil, err
 	}
@@ -158,15 +162,15 @@ func timeoutHint(err error, timeout time.Duration) error {
 // fingerprints, or whose chain verifies against the system roots (see
 // pinnedConfig).
 func TLSConfig(host, caFile string, pins []string) (*tls.Config, error) {
-	return tlsConfig(host, caFile, pins, nil)
+	return tlsConfig(host, caFile, pins, nil, nil)
 }
 
-func tlsConfig(host, caFile string, pins []string, changed func(string)) (*tls.Config, error) {
+func tlsConfig(host, caFile string, pins []string, changed func(string), caSent func()) (*tls.Config, error) {
 	if len(pins) > 0 {
 		if caFile != "" {
 			return nil, errors.New("ca_file and tls_fingerprint can't both be set")
 		}
-		return pinnedConfig(host, pins, changed)
+		return pinnedConfig(host, pins, changed, caSent)
 	}
 	pool, err := SystemRoots()
 	if err != nil || pool == nil {

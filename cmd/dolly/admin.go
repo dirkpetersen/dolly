@@ -46,8 +46,10 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if abs, err := filepath.Abs(path); err == nil {
-		_, stopPins := watchPins(abs, stdout, false) // a "tls_fingerprint was updated" line among the checks
+		pins, stopPins := watchPins(abs, stdout, false) // a "tls_fingerprint was updated" line among the checks
+		pins.debug = true                               // interactive: show why a ca_file has no root
 		defer stopPins()
+		defer pins.Migrate(ctx)
 	}
 	res := check.Run(ctx, check.Options{
 		ConfigPath: path, GroupsOnly: *groups, SendTestMail: *sendTest,

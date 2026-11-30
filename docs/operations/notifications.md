@@ -54,7 +54,7 @@ So an AD outage that lasts overnight produces two or three mails total, not one 
 
 A **broken stale lock** (see [Run lock](../how-it-works/run-lock.md#stale-locks)) is always mailed too, even if the run that broke it then goes on to succeed.
 
-A **changed pinned certificate** is mailed whatever `on` says too. This happens when a server's certificate matches no `tls_fingerprint`, but verifies against the system CAs, so Dolly updates the pin (see [TLS certificates](tls.md#pins-update-themselves)). The subject is `<host> dolly sync: a server certificate changed`. The run itself is still a success.
+A **changed pinned certificate** is mailed whatever `on` says too. This happens when a server's certificate matches no `tls_fingerprint`, but verifies against the system CAs, so Dolly updates the pin (see [TLS certificates](tls.md#pins-update-themselves)). The subject is `<host> dolly sync: a server certificate changed`. The run itself is still a success. A side whose pins Dolly switches to a `ca_file`, or whose Dolly-written `ca_file` gets its root CA, is mailed in the same way, one time, with the subject `<host> dolly sync: TLS trust changed` (see [TLS certificates](tls.md#pins-switch-to-a-ca-file)).
 
 **Warnings** — ignored entries, conflicts, duplicate IDs, groups still waiting for their first member — are mailed only when the list changes from the previous run, whatever `on` says, so a long-standing conflict doesn't nag forever. A *changed* `uidNumber`/`gidNumber` is a change, not a warning, and follows the `changes`/`always` rule above like any other change.
 

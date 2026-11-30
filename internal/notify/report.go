@@ -30,6 +30,9 @@ type Report struct {
 	// PinsUpdated are the URLs of pinned servers whose new certificate
 	// verified against the system CAs, so their tls_fingerprint was updated.
 	PinsUpdated []string
+	// TrustSwitched has one line per config side this run switched from
+	// tls_fingerprint to a ca_file (the servers sent their CA).
+	TrustSwitched []string
 	// Plan is the run's plan, or nil if the run failed before planning
 	// (then the warnings list is unknown and the stored hash is kept).
 	Plan *planner.Plan
@@ -62,7 +65,7 @@ func Notes(ctx context.Context, n config.Notify, o Options, before []string, r R
 	if r.Host == "" {
 		r.Host = o.Hostname
 	}
-	out := Outcome{Now: r.End, Failure: r.Failure, Changed: r.Changed, BrokeLock: r.BrokeLock != nil, PinsUpdated: len(r.PinsUpdated) > 0, WarningsKey: r.scopeKey()}
+	out := Outcome{Now: r.End, Failure: r.Failure, Changed: r.Changed, BrokeLock: r.BrokeLock != nil, PinsUpdated: len(r.PinsUpdated)+len(r.TrustSwitched) > 0, WarningsKey: r.scopeKey()}
 	if r.Plan != nil {
 		out.WarningsKnown = true
 		out.WarningsHash = WarningsHash(r.Plan.Warnings)
@@ -105,6 +108,8 @@ func Compose(d Decision, before []string, r Report) Message {
 		subject = fmt.Sprintf("%s still failing since %s: %s", who, target.StatusNote(before, target.StatusFailureSince), short(r.Failure, 80))
 	case d.Has(ReasonStaleLock):
 		subject = fmt.Sprintf("%s broke a stale run lock", who)
+	case d.Has(ReasonPinUpdated) && len(r.PinsUpdated) == 0:
+		subject = fmt.Sprintf("%s: TLS trust changed", who)
 	case d.Has(ReasonPinUpdated):
 		subject = fmt.Sprintf("%s: a server certificate changed", who)
 	case d.Has(ReasonRecovered):
@@ -162,6 +167,9 @@ func Compose(d Decision, before []string, r Report) Message {
 	for _, u := range r.PinsUpdated {
 		fmt.Fprintf(&b, "\nThe certificate of %s changed. It verifies against the system CAs, so the run went on and tls_fingerprint was updated (see the run output).\n", u)
 	}
+	for _, l := range r.TrustSwitched {
+		fmt.Fprintf(&b, "\nTLS: %s.\n", l)
+	}
 	if out := strings.TrimRight(r.Output, "\n"); out != "" {
 		b.WriteString("\nRun output\n----------\n")
 		b.WriteString(out)
@@ -181,7 +189,7 @@ func reasonText(r Reason, before []string) string {
 	case ReasonStaleLock:
 		return "a stale run lock was broken"
 	case ReasonPinUpdated:
-		return "a pinned server certificate changed and tls_fingerprint was updated"
+		return "the TLS settings in the config were updated (a changed pinned certificate, or tls_fingerprint switched to ca_file)"
 	case ReasonRecovered:
 		return "the run succeeded after a failure"
 	case ReasonChanges:

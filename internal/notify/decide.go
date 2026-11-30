@@ -22,7 +22,7 @@ const (
 	ReasonFailureChanged Reason = "failure-changed" // the failure persists but differs from the one last mailed
 	ReasonReminder       Reason = "reminder"        // the failure persists and remind_every has passed
 	ReasonStaleLock      Reason = "stale-lock"      // this run broke a stale run lock
-	ReasonPinUpdated     Reason = "pin-updated"     // a pinned server's certificate changed and verified against the system CAs
+	ReasonPinUpdated     Reason = "pin-updated"     // the config's TLS trust changed: a new pin, or tls_fingerprint switched to ca_file
 	ReasonRecovered      Reason = "recovered"       // a run succeeded after a failure
 	ReasonChanges        Reason = "changes"         // on: changes or always, and the run applied changes
 	ReasonWarnings       Reason = "warnings"        // the warnings list (ignored entries, conflicts, ...) changed
@@ -41,7 +41,8 @@ type Outcome struct {
 	// BrokeLock: the run broke a stale run lock (a crashed run before it).
 	BrokeLock bool
 	// PinsUpdated: a pinned server's certificate changed, verified against
-	// the system CAs, and its tls_fingerprint was updated.
+	// the system CAs, and its tls_fingerprint was updated; or a pinned side
+	// was switched to a ca_file.
 	PinsUpdated bool
 	// Held: another run held the lock; such a run never sends mail.
 	Held bool

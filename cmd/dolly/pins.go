@@ -77,7 +77,21 @@ func trustSide(ctx context.Context, urls []string, stdout, stderr io.Writer) (ld
 		p, _ := url.Parse(u) // fetchAndPrint parsed it
 		hosts, chains = append(hosts, p.Hostname()), append(chains, chain)
 	}
-	return ldapconn.DecideTrust(hosts, chains)
+	t, err := ldapconn.DecideTrust(hosts, chains)
+	if err != nil || t.Kind != ldapconn.TrustCA {
+		return t, err
+	}
+	// The root is often not sent; with it in ca_file a new intermediate CA
+	// works too. Only a CA that signed a sent CA certificate is added.
+	cas, aiaErr := ldapconn.CompleteChain(ctx, t.CAs, issuerFetch(nil, "", fetchTimeout))
+	if aiaErr != nil {
+		fmt.Fprintf(stdout, "The root CA was not found (%v), so ca_file holds only the CA certificates the servers sent. Each real run (sync, adopt, unlock, check) tries again to add the root, also through AD's ldap:/// URLs with the bind account.\n\n", aiaErr)
+	}
+	for _, c := range cas[len(t.CAs):] {
+		fmt.Fprintf(stdout, "Root CA found through AIA (it signed a CA certificate the server sent):\n  subject: %s\n  sha256:  %s\n\n", c.Subject, ldapconn.Fingerprint(c))
+	}
+	t.CAs = cas
+	return t, nil
 }
 
 // applyTrust adds a TLS decision to s: ca_file and tls_fingerprint are
